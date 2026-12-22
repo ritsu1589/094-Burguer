@@ -1450,6 +1450,8 @@ function drawFakeQR(seed){
 
 /* ---------- criar pedido ---------- */
 var idemCheckout={sig:"",id:""};
+try{ var idemSalvo=JSON.parse(sessionStorage.getItem("094_idempotencia_checkout")||"null");
+  if(idemSalvo&&idemSalvo.sig&&idemSalvo.id) idemCheckout=idemSalvo; }catch(e){}
 function novoUUID(){
   if(window.crypto&&crypto.randomUUID) return crypto.randomUUID();
   return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g,function(c){
@@ -1457,7 +1459,8 @@ function novoUUID(){
 }
 function chaveIdempotencia(snap,t){
   var sig=JSON.stringify([snap.formaPag,snap.entrega,snap.F,snap.cupom,snap.cart,snap.prePedido,t.total]);
-  if(idemCheckout.sig!==sig) idemCheckout={sig:sig,id:novoUUID()};
+  if(idemCheckout.sig!==sig){ idemCheckout={sig:sig,id:novoUUID()};
+    try{ sessionStorage.setItem("094_idempotencia_checkout",JSON.stringify(idemCheckout)); }catch(e){} }
   return idemCheckout.id;
 }
 /* Pré-pedido "18h20"/"Assim que abrir" -> ISO com fuso (UTC via toISOString),
@@ -1546,7 +1549,7 @@ function finalizarPedido(snap,t,servidor){
     }
     var formaNome={pix:"Pix (demonstração)",dinheiro:"Dinheiro",maquininha:"Maquininha"}[snap.formaPag];
     var order={
-      id:(servidor&&servidor.id)||("p"+Date.now().toString(36)+Math.random().toString(36).slice(2,7)), num:num, criadoEm:new Date().toISOString(),
+      id:(servidor&&servidor.id)||("p"+Date.now().toString(36)+Math.random().toString(36).slice(2,7)), num:num, criadoEm:new Date().toISOString(), servidor:!!servidor,
       codigoAcompanhamento:(servidor&&servidor.codigo)||"", idempotenciaKey:snap.idempotenciaKey||"",
       status:"recebido", tipo:snap.entrega?"entrega":"retirada",
       prePedido:snap.prePedido,
@@ -1574,6 +1577,7 @@ function finalizarPedido(snap,t,servidor){
     beep(); toast("Pedido #"+fmtNum(num)+" recebido!");
     openTracking(order.id);
     precoAviso=""; idemCheckout={sig:"",id:""};
+    try{ sessionStorage.removeItem("094_idempotencia_checkout"); }catch(e){}
     if(panelOpen) renderPanel();
 }
 function orderWhatsText(o){
@@ -1597,9 +1601,35 @@ function orderWhatsText(o){
 }
 
 /* ---------- acompanhamento ---------- */
-var trackingId="";
+var trackingId="", trackingTimer=null, trackingBusy=false;
 function openTracking(id){ trackingId=id||S.ultimoPedidoId; renderTracking();
-  $("trackOverlay").classList.add("show"); }
+  $("trackOverlay").classList.add("show"); iniciarPollingAcompanhamento(); }
+function iniciarPollingAcompanhamento(){
+  if(trackingTimer) return;
+  var consultar=function(){
+    if(!$("trackOverlay").classList.contains("show")){
+      clearInterval(trackingTimer); trackingTimer=null; return; }
+    var o=orderById(trackingId);
+    if(!o||!o.codigoAcompanhamento||trackingBusy||
+       typeof BACKEND_094==="undefined"||!BACKEND_094.ativo) return;
+    trackingBusy=true;
+    backendAcompanhar(o.codigoAcompanhamento).then(function(r){
+      trackingBusy=false; if(!r) return;
+      var antes=JSON.stringify([o.status,o.total,o.pagamento.pago,o.historico,o.itens]);
+      o.status=r.status||o.status; o.total=+r.total; o.subtotal=+r.total-(+o.taxa||0)+(+o.desconto||0);
+      o.pagamento.pago=!!r.pago; o.historico=r.historico||o.historico;
+      if(r.prepedido_para) o.prePedido=new Date(r.prepedido_para).toLocaleString("pt-BR");
+      if(Array.isArray(r.itens)&&r.itens.length) o.itens=r.itens.map(function(i){
+        var antigo=o.itens.filter(function(x){return x.nome===i.nome;})[0]||{};
+        return {itemId:antigo.itemId||"",nome:i.nome,qtd:i.qtd,unit:+i.unit,
+          opcoes:(i.opcoes||[]).map(function(x){return x.nome+(+x.preco?" +R$ "+(+x.preco).toFixed(2).replace(".",","):"");}),
+          opcaoIds:antigo.opcaoIds||{},obs:i.obs||""}; });
+      var depois=JSON.stringify([o.status,o.total,o.pagamento.pago,o.historico,o.itens]);
+      if(antes!==depois){ save(); renderTracking(); renderStatus(); }
+    },function(){ trackingBusy=false; });
+  };
+  consultar(); trackingTimer=setInterval(consultar,15000);
+}
 function renderTracking(){
   var o=orderById(trackingId);
   if(!o){ $("trackBody").innerHTML='<div class="empty-cart">Nenhum pedido pra acompanhar ainda.</div>'; return; }
@@ -1651,6 +1681,19 @@ function renderTracking(){
       cm.dataset.confirma="1"; cm.textContent="Tem certeza? Toque de novo pra cancelar";
       setTimeout(function(){ if(cm.isConnected){ cm.dataset.confirma=""; cm.textContent="Cancelar meu pedido"; } },5000);
       return; }
+    if(typeof BACKEND_094!=="undefined"&&BACKEND_094.ativo){
+      if(!o.codigoAcompanhamento){ toast("Não achei o código deste pedido no servidor — fale com a loja"); return; }
+      cm.disabled=true; cm.textContent="Cancelando no servidor...";
+      backendCancelar(o.codigoAcompanhamento).then(function(){
+        changeStatus(o,"cancelado","cliente","Cancelado pelo cliente antes do preparo");
+        renderTracking(); toast("Pedido cancelado");
+      },function(err){
+        cm.disabled=false; cm.dataset.confirma=""; cm.textContent="Cancelar meu pedido";
+        toast("Não consegui cancelar: "+((err&&err.message)||"erro de conexão"));
+        iniciarPollingAcompanhamento();
+      });
+      return;
+    }
     changeStatus(o,"cancelado","cliente","Cancelado pelo cliente antes do preparo");
     renderTracking(); toast("Pedido cancelado");
   };
@@ -1707,6 +1750,8 @@ function changeStatus(o, next, quem, motivo){
    Página própria em tela cheia, separada da vitrine: navegação
    própria (voltar pra loja / sair) e pedidos em categorias. */
 var panelOpen=false, panelLogged=false, panelRole="gerente", panelTab="pedidos";
+var panelServer=false, panelPollTimer=null, panelPedidosConhecidos=null, panelCarregando=false;
+var panelPedidosAssinatura="", panelAutoLoginTentado=false;
 var panelSearch="", pendingCancelId="", orderCat="aceitar";
 var ROLE_TABS={gerente:["pedidos","cozinha","entregas","cardapio","cupons","relatorios","config"],
   atendente:["pedidos","cardapio"], cozinha:["cozinha"], entregador:["entregas"]};
@@ -1744,6 +1789,19 @@ function openPanel(){
   document.body.classList.add("panel-open");
   $("panelPage").classList.add("show");
   renderPanel(true);
+  /* sessão salva: refresh_token renova e entra sem digitar a senha de novo */
+  if(!panelLogged&&!panelAutoLoginTentado&&
+     typeof BACKEND_094!=="undefined"&&BACKEND_094.ativo&&
+     (BACKEND_094.accessToken||BACKEND_094.refreshToken)){
+    panelAutoLoginTentado=true;
+    backendEhDono().then(function(dono){
+      if(!dono||panelLogged||!panelOpen) return;
+      panelLogged=true; panelServer=true; panelPedidosConhecidos=null;
+      panelTab=ROLE_TABS[panelRole][0]; orderCat="aceitar"; renderPanel(true);
+      toast("Gerência conectada ao servidor");
+      backendCarregarPedidos(true); backendCarregarCupons(); iniciarPollingPainel();
+    },function(){});
+  }
 }
 function closePanel(){
   panelOpen=false;
@@ -1757,28 +1815,36 @@ function renderPanel(resetScroll){
   if(!panelLogged){
     body.innerHTML=panelTopbar(false)+
       '<div class="login-wrap"><h2>Gerência <em>da loja</em></h2>'+
-      '<p class="sub">Área do lojista em tela cheia, separada da vitrine. Os pedidos feitos nesta página aparecem aqui, na mesma sessão. '+
-      'Numa loja real, cada pessoa entra com seu login e o servidor garante as permissões.</p>'+
+      '<p class="sub">Área do lojista em tela cheia, separada da vitrine. '+
+      (typeof BACKEND_094!=="undefined"&&BACKEND_094.ativo
+        ? 'Entre com a senha do servidor do lojista; pedidos e alterações são reais.'
+        : 'Os pedidos feitos nesta página aparecem aqui, na mesma sessão.')+'</p>'+
       '<label class="f">Quem está entrando?<select id="pRole">'+
       '<option value="gerente">Gerente / dono</option><option value="atendente">Atendente</option>'+
       '<option value="cozinha">Cozinha</option><option value="entregador">Entregador</option></select></label>'+
-      '<label class="f">Senha<input id="pPass" type="password" placeholder="Senha do servidor ou 094 (demo local)"></label>'+
+      '<label class="f">Senha<input id="pPass" type="password" placeholder="'+
+      (typeof BACKEND_094!=="undefined"&&BACKEND_094.ativo?"Senha do servidor do lojista":"Senha demo local")+'"></label>'+
       '<p class="err" id="pErr"></p>'+
       '<button class="goldbtn" type="button" id="pLogin">Entrar na gerência</button></div>';
     $("pBack").onclick=closePanel;
     $("pLogin").onclick=function(){
       var senha=$("pPass").value;
       function entrar(servidor){
-        panelRole=$("pRole").value; panelLogged=true;
+        panelRole=$("pRole").value; panelLogged=true; panelServer=!!servidor;
+        panelPedidosConhecidos=null;
         panelTab=ROLE_TABS[panelRole][0]; orderCat="aceitar"; renderPanel(true);
-        toast(servidor?"Gerência conectada ao servidor":"Bem-vindo(a) à gerência · "+panelRole+" (demo local — pedidos reais exigem a senha do servidor)");
-        if(servidor) backendCarregarPedidos();
+        toast(servidor?"Gerência conectada ao servidor":"Bem-vindo(a) à gerência · "+panelRole+" (demo local)");
+        if(servidor){ backendCarregarPedidos(); backendCarregarCupons(); iniciarPollingPainel(); }
       }
-      if(senha==="094"){ entrar(false); return; }
-      /* senha diferente da demo = tenta login real do dono no Supabase Auth */
+      if(typeof BACKEND_094==="undefined"||!BACKEND_094.ativo){
+        if(senha==="094"){ entrar(false); return; }
+        var e0=$("pErr"); e0.textContent="Senha incorreta."; e0.style.display="block"; return;
+      }
+      /* Backend ativo: sem senha demo; só login real do dono no Supabase Auth. */
+      $("pLogin").disabled=true; $("pLogin").textContent="Entrando...";
       backendLoginDono(senha).then(function(){ entrar(true); },function(){
-        var e=$("pErr"); e.textContent="Senha incorreta. Demo local: 094 · servidor: senha do lojista@094burguer.app.";
-        e.style.display="block"; });
+        var e=$("pErr"); e.textContent="Senha incorreta para o servidor do lojista.";
+        e.style.display="block"; $("pLogin").disabled=false; $("pLogin").textContent="Entrar na gerência"; });
     };
     page.scrollTop=keepScroll;
     return;
@@ -1790,11 +1856,16 @@ function renderPanel(resetScroll){
   body.innerHTML=panelTopbar(true)+
     '<div class="panel-hero"><h2>Gerência <em>da loja</em></h2>'+
     '<p class="sub">'+(lojaAberta()?'<span class="dot open"></span>Loja aberta':'<span class="dot"></span>Loja fechada/pausada')+
-    ' · entrando como <b style="color:var(--gold2)">'+esc(panelRole)+'</b> · demonstração (dados neste navegador)</p></div>'+
+    ' · entrando como <b style="color:var(--gold2)">'+esc(panelRole)+'</b> · '+(panelServer?"servidor conectado":"demonstração local")+'</p></div>'+
     '<nav class="paneltabs" aria-label="Seções da gerência">'+tabs+'</nav>'+
     '<section class="panel-section"><div id="panelTabBody"></div></section>';
   $("pBack").onclick=closePanel;
-  $("pLogout").onclick=function(){ panelLogged=false; closePanel(); toast("Você saiu da gerência"); };
+  $("pLogout").onclick=function(){
+    panelLogged=false; panelServer=false; panelPedidosConhecidos=null;
+    if(panelPollTimer){ clearInterval(panelPollTimer); panelPollTimer=null; }
+    if(typeof backendLogoutDono==="function") backendLogoutDono();
+    S.orders=S.orders.filter(function(o){return !o.servidor||o.id===S.ultimoPedidoId;}); save();
+    closePanel(); toast("Você saiu da gerência"); };
   body.querySelectorAll("[data-tab]").forEach(function(b){
     b.onclick=function(){ panelTab=b.dataset.tab; renderPanel(true); }; });
   ({pedidos:tabPedidos,cozinha:tabCozinha,entregas:tabEntregas,cardapio:tabCardapio,
@@ -1818,6 +1889,8 @@ function orderCard(o, kitchen){
     else if(["confirmado","preparo","pronto","saiu"].indexOf(o.status)>=0)
       acts+='<button type="button" class="bad" data-cancel-order="'+o.id+'">Cancelar</button>';
     acts+='<button type="button" data-comanda="'+o.id+'">Comanda</button>';
+    if(o.status!=="cancelado")
+      acts+='<button type="button" data-paid="'+o.id+'">'+(o.pagamento.pago?"Desmarcar pago":"Marcar pago")+'</button>';
     if(o.tipo==="entrega" && ["confirmado","preparo","pronto"].indexOf(o.status)>=0)
       acts+='<input placeholder="Entregador" value="'+esc(o.entregador||"")+'" id="ent-'+o.id+'" style="width:120px">'+
             '<button type="button" data-assign="'+o.id+'">Atribuir</button>';
@@ -1845,15 +1918,44 @@ function orderCard(o, kitchen){
         '<br>Total: <b style="color:var(--gold2)">'+brl(o.total)+'</b></p>')+
     (acts?'<div class="acts">'+acts+'</div>':'')+'</article>';
 }
+function painelErroAcao(err){
+  toast("Não consegui gravar no servidor: "+((err&&err.message)||"erro de conexão"));
+}
+function painelAcaoServidor(botao,promessa,sucesso){
+  if(botao) botao.disabled=true;
+  return promessa.then(function(r){
+    return backendCarregarPedidos(true).then(function(){ if(sucesso) toast(sucesso); return r; });
+  },function(err){
+    painelErroAcao(err);
+    return backendCarregarPedidos(true).then(function(){ throw err; });
+  });
+}
 function bindOrderActions(root){
   root.querySelectorAll("[data-advance]").forEach(function(b){
     var oBind=orderById(b.dataset.advance), statusEsperado=oBind&&oBind.status;
     b.onclick=function(){
     var o=orderById(b.dataset.advance); if(!o) return;
     if(o.status!==statusEsperado){ renderPanel(); return; }
-    if(changeStatus(o,nextStatus(o),panelRole))
+    var destino=nextStatus(o);
+    if(panelServer&&o.servidor){
+      painelAcaoServidor(b,backendDonoMudarStatus(o.id,destino),
+        "Pedido #"+fmtNum(o.num)+" atualizado no servidor").catch(function(){});
+      return;
+    }
+    if(changeStatus(o,destino,panelRole))
       toast("Pedido #"+fmtNum(o.num)+" → "+catOfOrder(o).nome);
     renderPanel();
+  };});
+  root.querySelectorAll("[data-paid]").forEach(function(b){ b.onclick=function(){
+    var o=orderById(b.dataset.paid); if(!o) return;
+    var pago=!o.pagamento.pago;
+    if(panelServer&&o.servidor){
+      painelAcaoServidor(b,backendDonoMarcarPago(o.id,pago),
+        pago?"Pedido #"+fmtNum(o.num)+" marcado como pago":"Pagamento desmarcado").catch(function(){});
+      return;
+    }
+    o.pagamento.pago=pago; save(); renderPanel();
+    toast(pago?"Pedido marcado como pago":"Pagamento desmarcado");
   };});
   root.querySelectorAll("[data-cancel-order]").forEach(function(b){ b.onclick=function(){
     pendingCancelId=b.dataset.cancelOrder; openCancelReason();
@@ -1877,6 +1979,16 @@ function openCancelReason(){
     '<button class="ghostbtn" type="button" data-close>Voltar</button>';
   $("infoOverlay").classList.add("show");
   $("doCancel").onclick=function(){
+    if(panelServer&&o.servidor){
+      var btn=$("doCancel"); btn.disabled=true; btn.textContent="Cancelando no servidor...";
+      painelAcaoServidor(btn,backendDonoMudarStatus(o.id,"cancelado"),
+        "Pedido #"+fmtNum(o.num)+" → Cancelados").then(function(){
+          $("infoOverlay").classList.remove("show");
+        },function(){
+          btn.disabled=false; btn.textContent="Confirmar cancelamento";
+        });
+      return;
+    }
     changeStatus(o,"cancelado",panelRole,$("cancelReason").value);
     $("infoOverlay").classList.remove("show"); renderPanel();
     toast("Pedido #"+fmtNum(o.num)+" → Cancelados");
@@ -1982,6 +2094,18 @@ function tabPedidos(){
     var it=byId($("mItem").value);
     if(!it){ toast("Nenhum item disponível pra lançar — tudo esgotado"); return; }
     var qtd=Math.min(QTD_MAX,Math.max(1,Math.floor(+$("mQtd").value)||1)), tipo=$("mTipo").value;
+    if(panelServer){
+      var btnM=$("mCreate");
+      var snapManual={tipo:tipo,cliente:{nome:$("mNome").value.trim()||"Balcão",fone:""},
+        endereco:tipo==="entrega"?{rua:"(endereço a confirmar)",bairro:"",ref:""}:null,
+        pagamento:{forma:"No balcão",pago:false},cupom:"",obs:"",
+        idempotenciaKey:novoUUID(),
+        itens:[{itemId:it.id,nome:it.nome,qtd:qtd,unit:it.preco,opcoes:[],opcaoIds:{},obs:""}]};
+      orderCat="fazer";
+      painelAcaoServidor(btnM,backendDonoPedidoManual(snapManual),
+        "Pedido manual lançado no servidor").catch(function(){});
+      return;
+    }
     var num=proxNumPedido();
     var sub=it.preco*qtd, taxa=tipo==="entrega"?(sub>=S.config.gratisAcima?0:S.config.taxa):0;
     S.orders.push({id:"p"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),num:num,criadoEm:new Date().toISOString(),
@@ -2053,28 +2177,74 @@ function tabCardapio(){
     '<label class="f">Descrição<input id="nDesc" type="text" placeholder="Ingredientes…"></label></div>'+
     '<button class="goldbtn" type="button" id="nCreate">Adicionar ao cardápio</button>';
   el.querySelectorAll("[data-cat-toggle]").forEach(function(b){ b.onclick=function(){
-    S.catOff[b.dataset.catToggle]=!S.catOff[b.dataset.catToggle];
+    var id=b.dataset.catToggle, ativa=!!S.catOff[id];
+    if(panelServer){
+      b.disabled=true;
+      backendPatchTabela("categorias",id,{ativa:ativa}).then(function(){
+        return backendCarregarCardapioConfig();
+      }).then(function(){ renderPanel(); toast(ativa?"Categoria visível":"Categoria oculta"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
+    S.catOff[id]=!S.catOff[id];
     save(); renderMenu(); renderPanel(); }; });
   el.querySelectorAll("[data-price]").forEach(function(inp){ inp.onchange=function(){
     var v=parseFloat(inp.value); if(isNaN(v)||v<0){ renderPanel(); return; }
+    if(panelServer){
+      inp.disabled=true;
+      backendPatchTabela("itens",inp.dataset.price,{preco:v}).then(function(){
+        return backendCarregarCardapioConfig();
+      }).then(function(){ renderPanel(); toast("Preço atualizado no servidor"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
     S.itemOverrides[inp.dataset.price]=S.itemOverrides[inp.dataset.price]||{};
     S.itemOverrides[inp.dataset.price].preco=v;
     save(); renderMenu(); renderSlides(); refreshCartbar(); toast("Preço atualizado na vitrine");
   }; });
   el.querySelectorAll("[data-soldout]").forEach(function(b){ b.onclick=function(){
-    var id=b.dataset.soldout;
+    var id=b.dataset.soldout, atual=byId(id), esgotado=!(atual&&atual.esgotado);
+    if(panelServer){
+      b.disabled=true;
+      backendPatchTabela("itens",id,{esgotado:esgotado}).then(function(){
+        return backendCarregarCardapioConfig();
+      }).then(function(){ renderPanel();
+          toast(esgotado?"Item pausado (esgotado)":"Item de volta à venda"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
     S.itemOverrides[id]=S.itemOverrides[id]||{};
-    S.itemOverrides[id].esgotado=!S.itemOverrides[id].esgotado;
+    S.itemOverrides[id].esgotado=esgotado;
     save(); renderMenu(); renderSlides(); renderPanel();
-    toast(S.itemOverrides[id].esgotado?"Item pausado (esgotado)":"Item de volta à venda");
+    toast(esgotado?"Item pausado (esgotado)":"Item de volta à venda");
   }; });
   el.querySelectorAll("[data-del-item]").forEach(function(b){ b.onclick=function(){
+    if(panelServer){
+      b.disabled=true;
+      backendPatchTabela("itens",b.dataset.delItem,{ativo:false}).then(function(){
+        return backendCarregarCardapioConfig();
+      }).then(function(){ renderPanel(); toast("Produto retirado do cardápio"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
     S.extraItems=S.extraItems.filter(function(x){return x.id!==b.dataset.delItem;});
     save(); renderMenu(); renderPanel(); }; });
   $("nCreate").onclick=function(){
     var nome=$("nNome").value.trim(), preco=parseFloat($("nPreco").value);
     if(!nome||isNaN(preco)||preco<0){ toast("Informe nome e preço do produto"); return; }
-    S.extraItems.push({id:"extra"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),cat:$("nCat").value,nome:nome,
+    var novoId="extra"+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+    if(panelServer){
+      var btnN=$("nCreate"); btnN.disabled=true;
+      backendInserirTabela("itens",{id:novoId,categoria_id:$("nCat").value,nome:nome,
+        preco:preco,descricao:$("nDesc").value.trim()||"Novidade da casa.",badge:"Novo",
+        esgotado:false,ativo:true,ordem:999,
+        grupos:groupsFor({id:novoId,cat:$("nCat").value})}).then(function(){
+          return backendCarregarCardapioConfig();
+        }).then(function(){ renderPanel(); toast(nome+" entrou no cardápio do servidor"); },
+          function(err){ painelErroAcao(err); btnN.disabled=false; });
+      return;
+    }
+    S.extraItems.push({id:novoId,cat:$("nCat").value,nome:nome,
       preco:preco,img:"",art:"cup",badge:"Novo",ing:$("nDesc").value.trim()||"Novidade da casa."});
     save(); renderMenu(); renderPanel(); toast(nome+" entrou no cardápio");
   };
@@ -2087,7 +2257,7 @@ function tabCupons(){
       var desc=c.tipo==="percentual"?c.valor+"% de desconto":c.tipo==="fixo"?brl(c.valor)+" de desconto":"entrega grátis";
       return '<div class="adminrow"><div class="nm"><b>'+esc(c.codigo)+'</b><span>'+desc+
         ' · mínimo '+brl(c.minimo||0)+' · até '+esc(c.validade||"sem prazo")+
-        (c.limite?' · '+couponUses(c.codigo)+'/'+c.limite+' usos':' · '+couponUses(c.codigo)+' uso(s)')+
+        (c.limite?' · '+(panelServer?(c.usos||0):couponUses(c.codigo))+'/'+c.limite+' usos':' · '+(panelServer?(c.usos||0):couponUses(c.codigo))+' uso(s)')+
         (c.ativo?"":" · INATIVO")+'</span></div>'+
         '<span class="switch">'+(c.ativo?"Ativo":"Inativo")+'<button type="button" class="'+(c.ativo?"on":"")+'" data-coupon-toggle="'+i+'" aria-label="Ativar cupom"><i></i></button></span>'+
         '<button class="linkbtn" type="button" data-coupon-del="'+i+'" style="color:var(--red)">excluir</button></div>';
@@ -2102,8 +2272,25 @@ function tabCupons(){
     '<label class="f">Limite de usos (0 = sem limite)<input id="cLimite" type="number" min="0" value="0"></label></div>'+
     '<button class="goldbtn" type="button" id="cCreate">Criar cupom</button>';
   el.querySelectorAll("[data-coupon-toggle]").forEach(function(b){ b.onclick=function(){
-    var c=S.coupons[+b.dataset.couponToggle]; c.ativo=!c.ativo; save(); refreshCartbar(); renderPanel(); }; });
+    var c=S.coupons[+b.dataset.couponToggle];
+    if(panelServer){
+      b.disabled=true;
+      backendPatchTabela("cupons",c.codigo,{ativo:!c.ativo},"codigo").then(function(){
+        return backendCarregarCupons();
+      }).then(function(){ renderPanel(); },function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
+    c.ativo=!c.ativo; save(); refreshCartbar(); renderPanel(); }; });
   el.querySelectorAll("[data-coupon-del]").forEach(function(b){ b.onclick=function(){
+    var c=S.coupons[+b.dataset.couponDel];
+    if(panelServer){
+      b.disabled=true;
+      backendApagarTabela("cupons",c.codigo,"codigo").then(function(){
+        return backendCarregarCupons();
+      }).then(function(){ renderPanel(); toast("Cupom excluído"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
     S.coupons.splice(+b.dataset.couponDel,1); save(); refreshCartbar(); renderPanel(); }; });
   $("cCreate").onclick=function(){
     var codigo=$("cCodigo").value.trim().toUpperCase();
@@ -2111,9 +2298,20 @@ function tabCupons(){
     if(couponByCode(codigo)){ toast("Já existe um cupom com esse código"); return; }
     var cValor=Math.max(0,parseFloat($("cValor").value)||0);
     if($("cTipo").value==="percentual") cValor=Math.min(100,cValor);
-    S.coupons.push({codigo:codigo,tipo:$("cTipo").value,valor:cValor,
+    var novoCupom={codigo:codigo,tipo:$("cTipo").value,valor:cValor,
       minimo:Math.max(0,parseFloat($("cMinimo").value)||0),validade:$("cValidade").value||"2099-12-31",
-      limite:Math.max(0,parseInt($("cLimite").value)||0),ativo:true});
+      limite:Math.max(0,parseInt($("cLimite").value)||0),ativo:true};
+    if(panelServer){
+      var btnC=$("cCreate"); btnC.disabled=true;
+      backendInserirTabela("cupons",{codigo:novoCupom.codigo,tipo:novoCupom.tipo,
+        valor:novoCupom.valor,minimo:novoCupom.minimo,validade:novoCupom.validade,
+        limite_usos:novoCupom.limite,ativo:true}).then(function(){
+          return backendCarregarCupons();
+        }).then(function(){ renderPanel(); toast("Cupom "+codigo+" criado no servidor"); },
+          function(err){ painelErroAcao(err); btnC.disabled=false; });
+      return;
+    }
+    S.coupons.push(novoCupom);
     save(); renderPanel(); toast("Cupom "+codigo+" criado");
   };
 }
@@ -2139,17 +2337,40 @@ function tabConfig(){
     '<p class="hint">Pedidos, sacola, cupons e ajustes ficam só neste navegador. Apague quando quiser recomeçar a apresentação.</p>'+
     '<button class="ghostbtn" type="button" id="clearDemo">Apagar pedidos de demonstração</button>'+
     '<button class="ghostbtn" type="button" id="resetAll" style="color:var(--red)">Restaurar tudo (apagar dados locais)</button>';
-  $("cfgPausa").onclick=function(){ c.pausado=!c.pausado; save(); renderStatus(); renderPanel();
+  $("cfgPausa").onclick=function(){
+    var pausado=!c.pausado;
+    if(panelServer){
+      var btnP=$("cfgPausa"); btnP.disabled=true;
+      backendPatchTabela("loja_config",1,{pausado:pausado}).then(function(){
+        return backendCarregarCardapioConfig();
+      }).then(function(){ renderPanel(); toast(pausado?"Pedidos pausados":"Pedidos reabertos"); },
+        function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
+    c.pausado=pausado; save(); renderStatus(); renderPanel();
     toast(c.pausado?"Pedidos pausados":"Pedidos reabertos"); };
   $("cfgSom").onclick=function(){ c.som=!c.som; save(); renderPanel(); if(c.som) beep(); };
   $("cfgSave").onclick=function(){
-    c.abre=$("cfgAbre").value||c.abre; c.fecha=$("cfgFecha").value||c.fecha;
-    c.taxa=Math.max(0,parseFloat($("cfgTaxa").value)||0);
-    c.gratisAcima=Math.max(0,parseFloat($("cfgGratis").value)||0);
-    c.pedidoMinimo=Math.max(0,parseFloat($("cfgMinimo").value)||0);
-    c.pausaMsg=$("cfgPausaMsg").value; c.endereco=$("cfgEndereco").value;
-    c.preparoMin=Math.max(1,parseInt($("cfgPreparo").value)||25);
-    c.entregaMin=Math.max(1,parseInt($("cfgEntrega").value)||40);
+    var nova={abre:$("cfgAbre").value||c.abre,fecha:$("cfgFecha").value||c.fecha,
+      taxa:Math.max(0,parseFloat($("cfgTaxa").value)||0),
+      gratisAcima:Math.max(0,parseFloat($("cfgGratis").value)||0),
+      pedidoMinimo:Math.max(0,parseFloat($("cfgMinimo").value)||0),
+      pausaMsg:$("cfgPausaMsg").value,endereco:$("cfgEndereco").value,
+      preparoMin:Math.max(1,parseInt($("cfgPreparo").value)||25),
+      entregaMin:Math.max(1,parseInt($("cfgEntrega").value)||40)};
+    if(panelServer){
+      var btnS=$("cfgSave"); btnS.disabled=true; btnS.textContent="Salvando no servidor...";
+      backendPatchTabela("loja_config",1,{abre:nova.abre,fecha:nova.fecha,
+        taxa_entrega:nova.taxa,gratis_acima:nova.gratisAcima,
+        pedido_minimo:nova.pedidoMinimo,pausa_msg:nova.pausaMsg,
+        endereco:nova.endereco,preparo_min:nova.preparoMin,
+        entrega_min:nova.entregaMin}).then(function(){
+          return backendCarregarCardapioConfig();
+        }).then(function(){ renderPanel(); toast("Configurações salvas no servidor"); },
+          function(err){ painelErroAcao(err); renderPanel(); });
+      return;
+    }
+    Object.assign(c,nova);
     save(); refreshAll(); renderPanel(); toast("Configurações salvas e aplicadas na vitrine");
   };
   $("clearDemo").onclick=function(){
@@ -2299,9 +2520,14 @@ setInterval(function(){
 /* ===== Backend 094 (Supabase) — LIGADO 22/12/2026 (projeto 094-burguer) =====
    Pedido do cliente vai pro servidor; painel lê pedidos reais após login do dono. Sem pagamento real nesta fase:
    dinheiro / maquininha / pix_demo. O servidor recalcula o total. */
-var BACKEND_094 = { ativo:true, url:"https://segnttagccpskhabzilh.supabase.co", anonKey:"sb_publishable_4VF93c26gLv7Cl-KRw_10w_hI1HgbLu", accessToken:(typeof sessionStorage!=="undefined"&&sessionStorage.getItem("094_dono_token"))||"", checkoutUrl:"", turnstileToken:"" };
-/* accessToken = JWT do login do dono (Supabase Auth) quando o painel ligar;
-   funções dono_* recusam anon — dono é por user_id na tabela donos. */
+var BACKEND_094 = { ativo:true, url:"https://segnttagccpskhabzilh.supabase.co", anonKey:"sb_publishable_4VF93c26gLv7Cl-KRw_10w_hI1HgbLu", accessToken:"", refreshToken:"", expiresAt:0, checkoutUrl:"", turnstileToken:"" };
+try{
+  BACKEND_094.accessToken=sessionStorage.getItem("094_dono_token")||"";
+  BACKEND_094.refreshToken=sessionStorage.getItem("094_dono_refresh_token")||"";
+  BACKEND_094.expiresAt=+sessionStorage.getItem("094_dono_expires_at")||0;
+}catch(e){}
+/* accessToken = JWT do login do dono (Supabase Auth); refresh_token renova
+   a sessão sem pedir a senha de novo. Funções dono_* recusam anon. */
 function backendPayload(snap){
   /* aceita o pedido montado (cliente/pagamento/itens) ou o snapshot do
      placeOrder (F/formaPag/cart) — quem ligar o backend pode passar
@@ -2330,14 +2556,76 @@ function backendPayload(snap){
       opcoes:Object.keys(l.opcaoIds||{}).reduce(function(a,g){
         (l.opcaoIds[g]||[]).forEach(function(o){ a.push({grupo:g,opcao:o}); }); return a; },[]) }; }) };
 }
-function backendRpc(fn, body, token){
-  return fetch(BACKEND_094.url.replace(/\/$/,"")+"/rest/v1/rpc/"+fn, {
+function backendSalvarSessao(j){
+  BACKEND_094.accessToken=j.access_token||"";
+  if(j.refresh_token) BACKEND_094.refreshToken=j.refresh_token;
+  BACKEND_094.expiresAt=j.expires_at?+j.expires_at*1000
+    :Date.now()+((+j.expires_in||3600)*1000);
+  try{
+    sessionStorage.setItem("094_dono_token",BACKEND_094.accessToken);
+    sessionStorage.setItem("094_dono_refresh_token",BACKEND_094.refreshToken);
+    sessionStorage.setItem("094_dono_expires_at",String(BACKEND_094.expiresAt));
+  }catch(e){}
+  return j;
+}
+function backendLogoutDono(){
+  BACKEND_094.accessToken=""; BACKEND_094.refreshToken=""; BACKEND_094.expiresAt=0;
+  try{
+    sessionStorage.removeItem("094_dono_token");
+    sessionStorage.removeItem("094_dono_refresh_token");
+    sessionStorage.removeItem("094_dono_expires_at");
+  }catch(e){}
+}
+var backendRefreshPromise=null;
+function backendRenovarSessao(){
+  if(backendRefreshPromise) return backendRefreshPromise;
+  if(!BACKEND_094.refreshToken) return Promise.reject(new Error("sessão do lojista expirada"));
+  backendRefreshPromise=fetch(BACKEND_094.url+"/auth/v1/token?grant_type=refresh_token",{
     method:"POST",
-    headers:{ "Content-Type":"application/json", apikey:BACKEND_094.anonKey,
-              Authorization:"Bearer "+(token||BACKEND_094.anonKey) },
-    body:JSON.stringify(body)
-  }).then(function(r){ return r.json().then(function(j){
-    if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
+    headers:{"Content-Type":"application/json",apikey:BACKEND_094.anonKey},
+    body:JSON.stringify({refresh_token:BACKEND_094.refreshToken})
+  }).then(function(r){ return r.json().catch(function(){return {};}).then(function(j){
+    if(!r.ok||!j.access_token) throw new Error("sessão do lojista expirada");
+    return backendSalvarSessao(j);
+  }); }).then(function(j){ backendRefreshPromise=null; return j; },
+    function(e){ backendRefreshPromise=null; backendLogoutDono(); throw e; });
+  return backendRefreshPromise;
+}
+function backendTokenDono(forcar){
+  if(!forcar&&BACKEND_094.accessToken&&
+     (!BACKEND_094.expiresAt||BACKEND_094.expiresAt>Date.now()+60000))
+    return Promise.resolve(BACKEND_094.accessToken);
+  if(BACKEND_094.refreshToken)
+    return backendRenovarSessao().then(function(){ return BACKEND_094.accessToken; });
+  if(BACKEND_094.accessToken&&!forcar) return Promise.resolve(BACKEND_094.accessToken);
+  return Promise.reject(new Error("entre novamente na gerência"));
+}
+function backendFetch(path,opts,dono,retry){
+  opts=opts||{};
+  var tokenPromise=dono?backendTokenDono(false):Promise.resolve(BACKEND_094.anonKey);
+  return tokenPromise.then(function(token){
+    var headers=Object.assign({},opts.headers||{},
+      {apikey:BACKEND_094.anonKey,Authorization:"Bearer "+token});
+    if(opts.body&&!headers["Content-Type"]) headers["Content-Type"]="application/json";
+    return fetch(BACKEND_094.url.replace(/\/$/,"")+path,
+      Object.assign({},opts,{headers:headers}));
+  }).then(function(r){
+    if(dono&&r.status===401&&!retry&&BACKEND_094.refreshToken){
+      return backendRenovarSessao().then(function(){
+        return backendFetch(path,opts,true,true); });
+    }
+    if(r.status===204) return null;
+    return r.text().then(function(txt){
+      var j=null; try{ j=txt?JSON.parse(txt):null; }catch(e){}
+      if(!r.ok) throw new Error((j&&(j.message||j.msg||j.error_description||j.error))||
+        ("Erro no servidor ("+r.status+")"));
+      return j;
+    });
+  });
+}
+function backendRpc(fn, body, dono){
+  return backendFetch("/rest/v1/rpc/"+fn,
+    {method:"POST",body:JSON.stringify(body)},!!dono);
 }
 function backendCriarPedido(snap){
   /* Com checkoutUrl (Edge Function Turnstile+IP), criar pedido passa por ela;
@@ -2348,61 +2636,189 @@ function backendCriarPedido(snap){
                 Authorization:"Bearer "+BACKEND_094.anonKey },
       body:JSON.stringify({ p:backendPayload(snap),
                             turnstile_token:BACKEND_094.turnstileToken||"" })
-    }).then(function(r){ return r.json().then(function(j){
+    }).then(function(r){ return r.json().catch(function(){return {};}).then(function(j){
       if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
   }
   return backendRpc("criar_pedido",{p:backendPayload(snap)});
 }
 function backendAcompanhar(codigo){ return backendRpc("acompanhar_pedido",{p_codigo:codigo}); }
 function backendCancelar(codigo){ return backendRpc("cancelar_pedido",{p_codigo:codigo}); }
-/* Dono (painel, quando ligar): exige JWT do dono em BACKEND_094.accessToken.
-   Status 'retirado' = pronto+retirada, mesmo nome do front. pago_em só daqui. */
+/* Dono: status 'retirado' = pronto+retirada; pago_em só daqui. */
 function backendDonoMudarStatus(id,status){
-  return backendRpc("dono_mudar_status",{p_id:id,p_status:status},BACKEND_094.accessToken); }
+  return backendRpc("dono_mudar_status",{p_id:id,p_status:status},true); }
 function backendDonoMarcarPago(id,pago){
-  return backendRpc("dono_marcar_pago",{p_id:id,p_pago:pago!==false},BACKEND_094.accessToken); }
+  return backendRpc("dono_marcar_pago",{p_id:id,p_pago:pago!==false},true); }
 function backendDonoPedidoManual(snap){
-  return backendRpc("dono_criar_pedido_manual",{p:backendPayload(snap)},BACKEND_094.accessToken); }
+  return backendRpc("dono_criar_pedido_manual",{p:backendPayload(snap)},true); }
 
 function backendLoginDono(senha){
   return fetch(BACKEND_094.url+"/auth/v1/token?grant_type=password",{method:"POST",
     headers:{"Content-Type":"application/json",apikey:BACKEND_094.anonKey},
     body:JSON.stringify({email:"lojista@094burguer.app",password:senha})
-  }).then(function(r){ return r.json().then(function(j){
+  }).then(function(r){ return r.json().catch(function(){return {};}).then(function(j){
     if(!r.ok||!j.access_token) throw new Error("login recusado");
-    BACKEND_094.accessToken=j.access_token;
-    try{ sessionStorage.setItem("094_dono_token",j.access_token); }catch(e){}
-    return j; }); });
+    return backendSalvarSessao(j);
+  }); });
 }
-function backendCarregarPedidos(){
-  if(!BACKEND_094.accessToken) return Promise.resolve(0);
-  var h={apikey:BACKEND_094.anonKey,Authorization:"Bearer "+BACKEND_094.accessToken};
-  return fetch(BACKEND_094.url+"/rest/v1/pedidos?select=*&order=created_at.desc&limit=200",{headers:h})
-  .then(function(r){ return r.json(); }).then(function(rows){
+/* REST autenticado do dono pras tabelas que a RLS libera (cardápio/config/cupons).
+   Prefer: return=representation faz o PostgREST devolver a linha gravada;
+   zero linhas = RLS recusou (não finge sucesso). */
+function backendRestTabela(metodo,tabela,query,corpo){
+  return backendFetch("/rest/v1/"+tabela+(query?"?"+query:""),{
+    method:metodo,
+    headers:{Prefer:"return=representation"},
+    body:corpo==null?undefined:JSON.stringify(corpo)
+  },true).then(function(rows){
+    if(!Array.isArray(rows)||!rows.length)
+      throw new Error("o servidor não confirmou a gravação");
+    return rows;
+  });
+}
+function backendPatchTabela(tabela,id,corpo,campo){
+  return backendRestTabela("PATCH",tabela,
+    (campo||"id")+"=eq."+encodeURIComponent(id),corpo);
+}
+function backendInserirTabela(tabela,corpo){
+  return backendRestTabela("POST",tabela,"",corpo);
+}
+function backendApagarTabela(tabela,id,campo){
+  return backendRestTabela("DELETE",tabela,
+    (campo||"id")+"=eq."+encodeURIComponent(id),null);
+}
+function backendCarregarCupons(){
+  if(!panelServer) return Promise.resolve(0);
+  return backendFetch("/rest/v1/cupons?select=*&order=codigo",{},true)
+  .then(function(rows){
+    if(!Array.isArray(rows)) throw new Error("sem acesso aos cupons");
+    S.coupons=rows.map(function(c){ return {codigo:c.codigo,tipo:c.tipo,
+      valor:+c.valor,minimo:+c.minimo,validade:c.validade||"2099-12-31",
+      limite:+c.limite_usos||0,usos:+c.usos||0,ativo:!!c.ativo}; });
+    save(); refreshCartbar();
+    return rows.length;
+  }).catch(function(e){
+    toast("Não consegui ler cupons do servidor ("+e.message+")"); return 0; });
+}
+function backendEhDono(){ return backendRpc("eh_dono",{},true); }
+function backendCarregarPedidos(forcar){
+  if(panelCarregando)
+    return forcar?panelCarregando.then(function(){ return backendCarregarPedidos(true); })
+                 :panelCarregando;
+  if(!BACKEND_094.accessToken&&!BACKEND_094.refreshToken) return Promise.resolve(0);
+  panelCarregando=backendFetch(
+    "/rest/v1/pedidos?select=*,pedido_itens(*)&order=created_at.desc&limit=200",{},true)
+  .then(function(rows){
     if(!Array.isArray(rows)) throw new Error("sem acesso");
-    return fetch(BACKEND_094.url+"/rest/v1/pedido_itens?select=*&order=id",{headers:h})
-    .then(function(r){ return r.json(); }).then(function(itens){
-      var porPedido={}; (itens||[]).forEach(function(i){ (porPedido[i.pedido_id]=porPedido[i.pedido_id]||[]).push(i); });
-      var formaNome={dinheiro:"Dinheiro",maquininha:"Maquininha",pix_demo:"Pix (demonstração)",balcao:"Balcão"};
-      S.orders=rows.map(function(p){ return {
-        id:p.id, num:+p.num, criadoEm:p.created_at, servidor:true,
-        codigoAcompanhamento:p.codigo_acompanhamento||"", status:p.status, tipo:p.tipo,
-        prePedido:p.prepedido_para?new Date(p.prepedido_para).toLocaleString("pt-BR"):"",
-        cliente:{nome:p.cliente_nome,fone:p.cliente_fone}, endereco:p.endereco||null,
-        pagamento:{forma:formaNome[p.pagamento_forma]||p.pagamento_forma,pago:!!p.pago_em,
-          trocoPara:p.troco_para!=null?+p.troco_para:null,
-          trocoValor:p.troco_para!=null?Math.max(0,Math.round((+p.troco_para-+p.total)*100)/100):null},
-        itens:(porPedido[p.id]||[]).map(function(i){ return {itemId:i.item_id,nome:i.nome,qtd:i.qtd,unit:+i.unit,
-          opcoes:(i.opcoes||[]).map(function(o){return o.nome;}),opcaoIds:{},obs:i.obs||""}; }),
-        subtotal:+p.subtotal,desconto:+p.desconto,taxa:+p.taxa,total:+p.total,
-        cupom:p.cupom_codigo||"",obs:p.obs||"",historico:p.historico||[] }; });
-      if(panelOpen&&panelLogged) renderPanel();
-      return rows.length;
-    });
-  }).catch(function(e){ toast("Não consegui ler pedidos do servidor ("+e.message+")"); return 0; });
+    var formaNome={dinheiro:"Dinheiro",maquininha:"Maquininha",pix_demo:"Pix (demonstração)",balcao:"Balcão"};
+    var idsNovos=[];
+    if(panelPedidosConhecidos)
+      rows.forEach(function(p){ if(!panelPedidosConhecidos[p.id]) idsNovos.push(p); });
+    panelPedidosConhecidos={};
+    rows.forEach(function(p){ panelPedidosConhecidos[p.id]=1; });
+    var proprios=S.orders.filter(function(o){
+      return !o.servidor&&o.codigoAcompanhamento&&
+        !rows.some(function(p){return p.id===o.id;}); });
+    S.orders=rows.map(function(p){ return {
+      id:p.id, num:+p.num, criadoEm:p.created_at, servidor:true,
+      codigoAcompanhamento:p.codigo_acompanhamento||"", status:p.status, tipo:p.tipo,
+      prePedido:p.prepedido_para?new Date(p.prepedido_para).toLocaleString("pt-BR"):"",
+      cliente:{nome:p.cliente_nome,fone:p.cliente_fone}, endereco:p.endereco||null,
+      pagamento:{forma:formaNome[p.pagamento_forma]||p.pagamento_forma,pago:!!p.pago_em,
+        trocoPara:p.troco_para!=null?+p.troco_para:null,
+        trocoValor:p.troco_para!=null?Math.max(0,Math.round((+p.troco_para-+p.total)*100)/100):null},
+      itens:(p.pedido_itens||[]).slice().sort(function(a,b){return a.id-b.id;})
+        .map(function(i){ return {itemId:i.item_id,nome:i.nome,qtd:i.qtd,unit:+i.unit,
+          opcoes:(i.opcoes||[]).map(function(o){
+            return o.nome+(+o.preco?" +R$ "+(+o.preco).toFixed(2).replace(".",","):""); }),
+          opcaoIds:(i.opcoes||[]).reduce(function(acc,o){
+            (acc[o.grupo]=acc[o.grupo]||[]).push(o.opcao); return acc; },{}),
+          obs:i.obs||""}; }),
+      subtotal:+p.subtotal,desconto:+p.desconto,taxa:+p.taxa,total:+p.total,
+      cupom:p.cupom_codigo||"",obs:p.obs||"",historico:p.historico||[],
+      motivoCancelamento:p.status==="cancelado"?"Cancelado":"" }; }).concat(proprios);
+    var digitando=/INPUT|TEXTAREA|SELECT/.test(
+      document.activeElement&&document.activeElement.tagName||"");
+    var assinatura=JSON.stringify(rows);
+    var mudou=assinatura!==panelPedidosAssinatura;
+    panelPedidosAssinatura=assinatura;
+    if(panelOpen&&panelLogged&&!digitando&&(mudou||forcar)) renderPanel();
+    if(idsNovos.length){
+      beep();
+      toast(idsNovos.length===1
+        ?"Pedido novo #"+fmtNum(idsNovos[0].num)+" chegou!"
+        :idsNovos.length+" pedidos novos chegaram!");
+    }
+    return rows.length;
+  }).catch(function(e){
+    toast("Não consegui ler pedidos do servidor ("+e.message+")"); return 0;
+  }).then(function(n){ panelCarregando=false; return n; });
+  return panelCarregando;
 }
-
+function iniciarPollingPainel(){
+  if(panelPollTimer) clearInterval(panelPollTimer);
+  panelPollTimer=setInterval(function(){
+    if(!panelOpen||!panelLogged||!panelServer) return;
+    backendCarregarPedidos();
+  },15000);
+}
+/* Cardápio/config do servidor ao abrir; se a rede falhar, fica o local
+   (vitrine não abre vazia). Preço/esgotado/categoria/config vêm daqui. */
+function backendCarregarCardapioConfig(){
+  if(!BACKEND_094.ativo) return Promise.resolve(false);
+  return Promise.all([
+    backendFetch("/rest/v1/loja_config?select=*&id=eq.1",{},false),
+    backendFetch("/rest/v1/categorias?select=*&order=ordem",{},false),
+    backendFetch("/rest/v1/itens?select=*&order=ordem",{},false),
+    backendFetch("/rest/v1/grupos_opcoes?select=*",{},false),
+    backendFetch("/rest/v1/opcoes?select=*",{},false)
+  ]).then(function(r){
+    var cfg=(r[0]||[])[0], cats=r[1]||[], itens=r[2]||[],
+        grupos=r[3]||[], opcoes=r[4]||[];
+    if(!cfg||!itens.length) throw new Error("cardápio do servidor vazio");
+    S.config.abre=String(cfg.abre||S.config.abre).slice(0,5);
+    S.config.fecha=String(cfg.fecha||S.config.fecha).slice(0,5);
+    S.config.taxa=+cfg.taxa_entrega; S.config.gratisAcima=+cfg.gratis_acima;
+    S.config.pedidoMinimo=+cfg.pedido_minimo;
+    S.config.preparoMin=+cfg.preparo_min; S.config.entregaMin=+cfg.entrega_min;
+    S.config.pausado=!!cfg.pausado; S.config.pausaMsg=cfg.pausa_msg||"";
+    S.config.endereco=cfg.endereco||S.config.endereco;
+    var catsAtivas={}; cats.forEach(function(c){ catsAtivas[c.id]=1;
+      /* nome de exibição local preservado (visual aprovado); servidor manda ativa */ });
+    CATS.forEach(function(c){ S.catOff[c.id]=!catsAtivas[c.id]; });
+    var idsBase={}; BASE_ITEMS.forEach(function(it){ idsBase[it.id]=1; });
+    var idsServidor={};
+    S.extraItems=[];
+    itens.forEach(function(it){
+      idsServidor[it.id]=1;
+      S.itemOverrides[it.id]={preco:+it.preco,nome:it.nome,cat:it.categoria_id,
+        esgotado:!!it.esgotado};
+      if(!idsBase[it.id]) S.extraItems.push({id:it.id,cat:it.categoria_id,
+        nome:it.nome,preco:+it.preco,img:"",art:"cup",badge:it.badge||"",
+        ing:it.descricao||"Novidade da casa."});
+    });
+    /* item base que sumiu/inativou no servidor não vende pela vitrine */
+    BASE_ITEMS.forEach(function(it){
+      if(!idsServidor[it.id]){
+        S.itemOverrides[it.id]=S.itemOverrides[it.id]||{};
+        S.itemOverrides[it.id].esgotado=true;
+      }
+    });
+    grupos.forEach(function(g){
+      if(!GROUPS[g.id]) GROUPS[g.id]={nome:g.nome,obrig:!!g.obrigatorio,
+        min:+g.min_escolhas,max:+g.max_escolhas,ajuda:"",opcoes:[]};
+      GROUPS[g.id].nome=g.nome; GROUPS[g.id].obrig=!!g.obrigatorio;
+      GROUPS[g.id].min=+g.min_escolhas; GROUPS[g.id].max=+g.max_escolhas;
+      GROUPS[g.id].opcoes=opcoes.filter(function(o){return o.grupo_id===g.id;})
+        .map(function(o){ return {id:o.id,nome:o.nome,preco:+o.preco}; });
+    });
+    normalizarEstado(); save(); refreshAll();
+    if(panelOpen&&panelLogged&&
+       !/INPUT|TEXTAREA|SELECT/.test(document.activeElement&&document.activeElement.tagName||""))
+      renderPanel();
+    return true;
+  }).catch(function(){ return false; });
+}
 refreshAll();
+backendCarregarCardapioConfig();
 </script>
 </body>
 </html>
