@@ -713,10 +713,11 @@ function normalizarEstado(){
     l.opcoes=Array.isArray(l.opcoes)?l.opcoes.map(String)
       :(typeof l.opcoes==="string"&&l.opcoes.trim()?[l.opcoes]:[]);
     if(!l.opcaoIds||typeof l.opcaoIds!=="object"||Array.isArray(l.opcaoIds)) l.opcaoIds={}; });
-  var tetoItem={};
+  var tetoItem={}, tetoTotal=0;
   S.cart=S.cart.filter(function(l){ var k=l.itemId||l.nome||"";
-    var resta=20-(tetoItem[k]||0); if(resta<=0) return false;
-    l.qtd=Math.min(l.qtd,resta); tetoItem[k]=(tetoItem[k]||0)+l.qtd; return true; });
+    var resta=Math.min(20-(tetoItem[k]||0),100-tetoTotal); if(resta<=0) return false;
+    l.qtd=Math.min(l.qtd,resta); tetoItem[k]=(tetoItem[k]||0)+l.qtd;
+    tetoTotal+=l.qtd; return true; }).slice(0,50);
 }
 normalizarEstado();
 function save(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(S)); }catch(e){} }
@@ -762,10 +763,13 @@ function proxNumPedido(){
 function parseTroco(v){
   var t=String(v==null?"":v).replace(/r\$/i,"").trim();
   if(!t) return null;
+  /* formato fechado: 100 / 100,50 / 80.50 / 1.000 / 1.234,56.
+     Antes parseFloat aceitava "50abc" como 50 e "Infinity" passava. */
+  if(!/^(\d{1,3}(\.\d{3})+(,\d{1,2})?|\d+([.,]\d{1,2})?)$/.test(t)) return NaN;
   if(t.indexOf(",")>=0) t=t.replace(/\./g,"").replace(",",".");
   else if(/^\d{1,3}(\.\d{3})+$/.test(t)) t=t.replace(/\./g,"");
   var n=parseFloat(t);
-  return isNaN(n) ? NaN : Math.round(n*100)/100;
+  return isFinite(n) ? Math.round(n*100)/100 : NaN;
 }
 function trocoErro(valorDigitado, total){
   var para=parseTroco(valorDigitado);
@@ -793,6 +797,7 @@ function hojeStr(){ var d=new Date(); return d.getFullYear()+"-"+("0"+(d.getMont
 function dataLocalStr(iso){ var d=new Date(iso); if(isNaN(d)) return "";
   return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2); }
 var QTD_MAX=20; /* teto por linha da sacola (mesmo do modal do item) */
+var QTD_PEDIDO_MAX=100; /* teto do pedido inteiro, mesmo do servidor */
 function enderecoErro(rua){
   var r=String(rua||"").trim();
   if(!/[A-Za-zÀ-ÿ]{3,}/.test(r)) return "Informe a rua e o número (ex.: Av. Brasil, 95).";
@@ -800,8 +805,13 @@ function enderecoErro(rua){
     return "Faltou o número da casa (ex.: Av. Brasil, 95 — ou s/n se não tiver).";
   return "";
 }
-function foneErro(fone){
+function foneDigitos(fone){
   var d=String(fone||"").replace(/\D/g,"");
+  if(d.length===13 && d.slice(0,2)==="55") d=d.slice(2); /* +55 colado do WhatsApp */
+  return d;
+}
+function foneErro(fone){
+  var d=foneDigitos(fone);
   var DDDS=["11","12","13","14","15","16","17","18","19","21","22","24","27","28","31","32","33","34","35","37","38","41","42","43","44","45","46","47","48","49","51","53","54","55","61","62","63","64","65","66","67","68","69","71","73","74","75","77","79","81","82","83","84","85","86","87","88","89","91","92","93","94","95","96","97","98","99"];
   if(d.length===11 && d[2]==="9" && DDDS.indexOf(d.slice(0,2))>=0) return "";
   return "Informe um WhatsApp válido com DDD (ex.: (94) 99999-0000).";
@@ -1143,7 +1153,7 @@ function lineFromDetail(){
   });
   return {itemId:D.item.id, nome:D.item.nome, img:"", art:D.item.art||"",
     unit:detailUnit(), qtd:D.qtd, opcoes:labels, opcaoIds:JSON.parse(JSON.stringify(D.sel)),
-    obs:D.obs.trim()};
+    obs:D.obs.trim().slice(0,140)};
 }
 function confirmDetail(){
   if(!D) return;
@@ -1170,6 +1180,10 @@ function confirmDetail(){
     if(jaTem>=QTD_MAX){ toast("Máximo de "+QTD_MAX+" por item na sacola"); return; }
     if(jaTem+line.qtd>QTD_MAX){ line.qtd=QTD_MAX-jaTem;
       toast("Máximo de "+QTD_MAX+" por item na sacola"); }
+    var cabePedido=QTD_PEDIDO_MAX-qtdTotal();
+    if(cabePedido<=0){ toast("Pedido grande demais ("+QTD_PEDIDO_MAX+" itens) — fale com a loja"); return; }
+    if(line.qtd>cabePedido){ line.qtd=cabePedido;
+      toast("Pedido grande demais ("+QTD_PEDIDO_MAX+" itens) — fale com a loja"); }
     if(found){ found.qtd+=line.qtd; } else S.cart.push(line);
     toast(line.nome+" na sacola · total "+brl(totals().total));
   }
@@ -1215,6 +1229,7 @@ function quickAdd(id){
   S.cart.forEach(function(l){
     if(JSON.stringify([l.itemId,l.opcaoIds,l.obs])===sig) found=l; });
   if(cartQtyOf(it.id)>=QTD_MAX){ toast("Máximo de "+QTD_MAX+" por item na sacola"); return; }
+  if(qtdTotal()>=QTD_PEDIDO_MAX){ toast("Pedido grande demais ("+QTD_PEDIDO_MAX+" itens) — fale com a loja"); return; }
   if(found){ found.qtd++; } else S.cart.push(line);
   save(); renderMenu(); refreshCartbar(); pulseCart();
   if($("cartOverlay").classList.contains("show")) renderStep();
@@ -1301,12 +1316,12 @@ function renderStep(){
       '<div class="seg" role="group" aria-label="Entrega ou retirada">'+
       '<button type="button" id="segEntrega" class="'+(entrega?"on":"")+'">Entrega<small>Motoboy · taxa no total</small></button>'+
       '<button type="button" id="segRetirada" class="'+(!entrega?"on":"")+'">Retirada<small>Sem taxa · '+esc(S.config.endereco.split("·")[0])+'</small></button></div>'+
-      '<div class="two"><label class="f">Seu nome<input id="fNome" type="text" autocomplete="name" placeholder="Como te chamamos?" value="'+esc(F.nome)+'"></label>'+
+      '<div class="two"><label class="f">Seu nome<input id="fNome" type="text" maxlength="80" autocomplete="name" placeholder="Como te chamamos?" value="'+esc(F.nome)+'"></label>'+
       '<label class="f">WhatsApp<input id="fFone" type="tel" autocomplete="tel" inputmode="tel" placeholder="(94) 9…" value="'+esc(F.fone)+'"></label></div>'+
       (entrega
-        ? '<div class="two"><label class="f">Rua e número<input id="fRua" type="text" autocomplete="street-address" placeholder="Rua…, nº…" value="'+esc(F.rua)+'"></label>'+
-          '<label class="f">Bairro<input id="fBairro" type="text" placeholder="Seu bairro" value="'+esc(F.bairro)+'"></label></div>'+
-          '<label class="f">Ponto de referência<input id="fRef" type="text" placeholder="Perto de… (opcional)" value="'+esc(F.ref)+'"></label>'+
+        ? '<div class="two"><label class="f">Rua e número<input id="fRua" type="text" maxlength="160" autocomplete="street-address" placeholder="Rua…, nº…" value="'+esc(F.rua)+'"></label>'+
+          '<label class="f">Bairro<input id="fBairro" type="text" maxlength="80" placeholder="Seu bairro" value="'+esc(F.bairro)+'"></label></div>'+
+          '<label class="f">Ponto de referência<input id="fRef" type="text" maxlength="160" placeholder="Perto de… (opcional)" value="'+esc(F.ref)+'"></label>'+
           '<p class="hint">Seu endereço fica salvo neste aparelho pra recompra em um toque. Taxa de demonstração: '+brl(S.config.taxa)+' (grátis acima de '+brl(S.config.gratisAcima)+').</p>'
         : '<p class="hint" style="margin-top:12px">Retire em: <b style="color:var(--gold2)">'+esc(S.config.endereco)+'</b>. Avisamos aqui quando estiver pronto.</p>')+
       (lojaAberta()?'':'<label class="f">Pré-pedido pra que horas?<select id="fHora">'+
@@ -1323,6 +1338,7 @@ function renderStep(){
     $("toStep3").onclick=function(){
       readStep2();
       if(!F.nome.trim()) return setErr("Me diz seu nome pra gente te chamar.");
+      if(F.nome.trim().length>80) return setErr("Nome muito longo — resume pra até 80 letras, por favor.");
       if(foneErro(F.fone)) return setErr(foneErro(F.fone));
       if(entrega && enderecoErro(F.rua)) return setErr(enderecoErro(F.rua));
       if(entrega && !F.bairro.trim()) return setErr("Preencha o bairro pra entrega.");
@@ -1431,7 +1447,7 @@ function readStep2(){
 }
 function readStep3(){
   if($("fTroco")) F.troco=$("fTroco").value;
-  if($("fObs")) F.obs=$("fObs").value;
+  if($("fObs")) F.obs=$("fObs").value.slice(0,200);
 }
 function drawFakeQR(seed){
   var grid=$("qrGrid"); if(!grid) return;
@@ -1504,6 +1520,8 @@ function placeOrder(){
   if(cupomAntes && !S.cupomAplicado){ step=1; renderStep();
     return setErr((cupomAviso||"O cupom foi removido.")+" Confira o novo total antes de confirmar."); }
   if(qtdTotal()===0) return setErr("Sua sacola está vazia.");
+  if(qtdTotal()>QTD_PEDIDO_MAX||S.cart.length>50)
+    return setErr("Pedido grande demais — fale com a loja pra fechar esse tamanho.");
   var esgotado=S.cart.filter(function(l){ var it=byId(l.itemId); return !it||it.esgotado; });
   if(esgotado.length) return setErr(esgotado[0].nome+" esgotou enquanto você montava o pedido. Remova o item pra continuar.");
   if(S.config.pedidoMinimo>0 && t.sub<S.config.pedidoMinimo)
@@ -1564,7 +1582,7 @@ function finalizarPedido(snap,t,servidor){
         opcoes:l.opcoes.slice(),
         opcaoIds:JSON.parse(JSON.stringify(l.opcaoIds||{})),obs:l.obs||""}; }),
       subtotal:t.sub, desconto:t.desconto, taxa:t.taxa, total:t.total,
-      cupom:snap.cupom, obs:snap.F.obs.trim(),
+      cupom:snap.cupom, obs:snap.F.obs.trim().slice(0,200),
       historico:[{status:"recebido",em:new Date().toISOString(),quem:"cliente"}]
     };
     S.orders.push(order);
@@ -1703,7 +1721,7 @@ function renderTracking(){
       var it=l.itemId?byId(l.itemId):null;
       if(!it) it=items().filter(function(x){return x.nome===l.nome;})[0]||null; /* pedido antigo/demo sem itemId */
       if(it&&!it.esgotado){
-        var cabe=QTD_MAX-cartQtyOf(it.id);
+        var cabe=Math.min(QTD_MAX-cartQtyOf(it.id),QTD_PEDIDO_MAX-qtdTotal());
         if(cabe>0){ var q=Math.min(cabe,l.qtd);
           var sig=JSON.stringify([it.id,l.opcaoIds||{},l.obs||""]), found=null;
           S.cart.forEach(function(x){ if(JSON.stringify([x.itemId,x.opcaoIds,x.obs])===sig) found=x; });
@@ -2146,7 +2164,7 @@ function tabEntregas(){
         '<br>'+(o.pagamento.pago?"<b style='color:var(--green)'>Já pago</b>":"Receber <b>"+brl(o.total)+"</b> · "+esc(o.pagamento.forma)+
           esc(trocoTexto(o)))+'</p>'+
         '<div class="acts">'+(o.endereco&&o.endereco.bairro?'<a class="addbtn" style="text-decoration:none;display:inline-flex;align-items:center;padding:10px 14px" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(addr)+'">Abrir no mapa</a>':'<span class="hint">Endereço a confirmar com o cliente</span>')+
-        (o.cliente.fone?'<a class="addbtn" style="text-decoration:none;display:inline-flex;align-items:center;padding:10px 14px;background:var(--card2);color:var(--cream);box-shadow:none" href="tel:+55'+o.cliente.fone.replace(/\D/g,"")+'">Ligar</a>':'')+
+        (o.cliente.fone?'<a class="addbtn" style="text-decoration:none;display:inline-flex;align-items:center;padding:10px 14px;background:var(--card2);color:var(--cream);box-shadow:none" href="tel:+55'+foneDigitos(o.cliente.fone)+'">Ligar</a>':'')+
         '<button type="button" class="go" data-advance="'+o.id+'">'+(o.status==="pronto"?"Saí para entrega":"Entreguei ✓")+'</button></div></article>';
     }).join(""):'<div class="cat-empty"><b>Nenhuma entrega aguardando</b>Quando um pedido ficar pronto pra entrega, ele aparece aqui.</div>')+'</div>';
   bindOrderActions(el);
@@ -2189,7 +2207,7 @@ function tabCardapio(){
     S.catOff[id]=!S.catOff[id];
     save(); renderMenu(); renderPanel(); }; });
   el.querySelectorAll("[data-price]").forEach(function(inp){ inp.onchange=function(){
-    var v=parseFloat(inp.value); if(isNaN(v)||v<0){ renderPanel(); return; }
+    var v=parseFloat(inp.value); if(!isFinite(v)||v<0){ renderPanel(); return; }
     if(panelServer){
       inp.disabled=true;
       backendPatchTabela("itens",inp.dataset.price,{preco:v}).then(function(){
@@ -2231,7 +2249,7 @@ function tabCardapio(){
     save(); renderMenu(); renderPanel(); }; });
   $("nCreate").onclick=function(){
     var nome=$("nNome").value.trim(), preco=parseFloat($("nPreco").value);
-    if(!nome||isNaN(preco)||preco<0){ toast("Informe nome e preço do produto"); return; }
+    if(!nome||!isFinite(preco)||preco<0){ toast("Informe nome e preço do produto"); return; }
     var novoId="extra"+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
     if(panelServer){
       var btnN=$("nCreate"); btnN.disabled=true;
@@ -2296,7 +2314,10 @@ function tabCupons(){
     var codigo=$("cCodigo").value.trim().toUpperCase();
     if(!codigo){ toast("Informe o código do cupom"); return; }
     if(couponByCode(codigo)){ toast("Já existe um cupom com esse código"); return; }
-    var cValor=Math.max(0,parseFloat($("cValor").value)||0);
+    var cValor=parseFloat($("cValor").value);
+    if($("cTipo").value!=="entrega"&&(!isFinite(cValor)||cValor<=0)){
+      toast("Informe o valor do cupom"); return; }
+    cValor=Math.max(0,isFinite(cValor)?cValor:0);
     if($("cTipo").value==="percentual") cValor=Math.min(100,cValor);
     var novoCupom={codigo:codigo,tipo:$("cTipo").value,valor:cValor,
       minimo:Math.max(0,parseFloat($("cMinimo").value)||0),validade:$("cValidade").value||"2099-12-31",
@@ -2351,13 +2372,16 @@ function tabConfig(){
     toast(c.pausado?"Pedidos pausados":"Pedidos reabertos"); };
   $("cfgSom").onclick=function(){ c.som=!c.som; save(); renderPanel(); if(c.som) beep(); };
   $("cfgSave").onclick=function(){
+    function cfgNum(id,atual,min){
+      var raw=String($(id).value).trim(), v=parseFloat(raw);
+      return raw===""||!isFinite(v)||v<min ? atual : v; }
     var nova={abre:$("cfgAbre").value||c.abre,fecha:$("cfgFecha").value||c.fecha,
-      taxa:Math.max(0,parseFloat($("cfgTaxa").value)||0),
-      gratisAcima:Math.max(0,parseFloat($("cfgGratis").value)||0),
-      pedidoMinimo:Math.max(0,parseFloat($("cfgMinimo").value)||0),
+      taxa:cfgNum("cfgTaxa",c.taxa,0),
+      gratisAcima:cfgNum("cfgGratis",c.gratisAcima,0),
+      pedidoMinimo:cfgNum("cfgMinimo",c.pedidoMinimo,0),
       pausaMsg:$("cfgPausaMsg").value,endereco:$("cfgEndereco").value,
-      preparoMin:Math.max(1,parseInt($("cfgPreparo").value)||25),
-      entregaMin:Math.max(1,parseInt($("cfgEntrega").value)||40)};
+      preparoMin:Math.floor(cfgNum("cfgPreparo",c.preparoMin,1)),
+      entregaMin:Math.floor(cfgNum("cfgEntrega",c.entregaMin,1))};
     if(panelServer){
       var btnS=$("cfgSave"); btnS.disabled=true; btnS.textContent="Salvando no servidor...";
       backendPatchTabela("loja_config",1,{abre:nova.abre,fecha:nova.fecha,
@@ -2452,6 +2476,8 @@ document.addEventListener("click",function(e){
   if(add && !add.disabled){ quickAdd(add.dataset.add); return; }
   var incItem=e.target.closest("[data-incitem]");
   if(incItem){
+    if(placing){ toast("Pedido enviando — aguarda um instante"); return; }
+    if(qtdTotal()>=QTD_PEDIDO_MAX){ toast("Pedido grande demais ("+QTD_PEDIDO_MAX+" itens) — fale com a loja"); return; }
     var itInc=byId(incItem.dataset.incitem);
     if(itInc && itInc.esgotado){ toast(itInc.nome+" está esgotado agora"); return; }
     for(var j=S.cart.length-1;j>=0;j--)
@@ -2465,25 +2491,29 @@ document.addEventListener("click",function(e){
   var opt=e.target.closest("[data-opt]");
   if(opt && D){ var p=opt.dataset.opt.split(":"); toggleOpt(p[0],p[1]); return; }
   var dec=e.target.closest("[data-decitem]");
-  if(dec){
+  if(dec){ if(placing){ toast("Pedido enviando — aguarda um instante"); return; }
     for(var i=S.cart.length-1;i>=0;i--) if(S.cart[i].itemId===dec.dataset.decitem){
       S.cart[i].qtd--; if(S.cart[i].qtd<=0) S.cart.splice(i,1); break; }
     save(); renderMenu(); refreshCartbar(); return;
   }
   var inc=e.target.closest("[data-line-inc]");
-  if(inc){ var li=S.cart[+inc.dataset.lineInc];
+  if(inc){ if(placing){ toast("Pedido enviando — aguarda um instante"); return; }
+    if(qtdTotal()>=QTD_PEDIDO_MAX){ toast("Pedido grande demais ("+QTD_PEDIDO_MAX+" itens) — fale com a loja"); return; }
+    var li=S.cart[+inc.dataset.lineInc];
     var itInc2=byId(li.itemId);
     if(!itInc2||itInc2.esgotado){ toast(li.nome+" está esgotado agora"); return; }
     if(cartQtyOf(li.itemId)>=QTD_MAX){ toast("Máximo de "+QTD_MAX+" por item na sacola"); return; }
     li.qtd++; save(); renderMenu(); refreshCartbar(); renderStep(); return; }
   var ldec=e.target.closest("[data-line-dec]");
-  if(ldec){ var l=S.cart[+ldec.dataset.lineDec]; l.qtd--;
+  if(ldec){ if(placing){ toast("Pedido enviando — aguarda um instante"); return; }
+    var l=S.cart[+ldec.dataset.lineDec]; l.qtd--;
     if(l.qtd<=0) S.cart.splice(+ldec.dataset.lineDec,1);
     save(); renderMenu(); refreshCartbar(); renderStep(); return; }
   var ed=e.target.closest("[data-editline]");
   if(ed){ var line=S.cart[+ed.dataset.editline]; openDetail(line.itemId,+ed.dataset.editline); return; }
   var rem=e.target.closest("[data-removeline]");
-  if(rem){ S.cart.splice(+rem.dataset.removeline,1);
+  if(rem){ if(placing){ toast("Pedido enviando — aguarda um instante"); return; }
+    S.cart.splice(+rem.dataset.removeline,1);
     save(); renderMenu(); refreshCartbar(); renderStep(); return; }
   var legal=e.target.closest("[data-legal]");
   if(legal){ openLegal(legal.dataset.legal); return; }
@@ -2542,17 +2572,23 @@ function backendPayload(snap){
   var troco=snap.pagamento?(snap.pagamento.trocoPara!=null?+snap.pagamento.trocoPara:null)
     :(snap.F?parseTroco(snap.F.troco):null);
   return { tipo:snap.tipo||(snap.entrega?"entrega":"retirada"),
-    nome:cli.nome, fone:String(cli.fone||"").replace(/\D/g,""),
-    endereco:snap.endereco||(snap.entrega&&snap.F
-      ? {rua:snap.F.rua,bairro:snap.F.bairro,ref:snap.F.ref} : null),
+    nome:String(cli.nome||"").trim().slice(0,80), fone:foneDigitos(cli.fone),
+    endereco:snap.endereco
+      ? {rua:String(snap.endereco.rua||"").slice(0,160),
+         bairro:String(snap.endereco.bairro||"").slice(0,80),
+         ref:String(snap.endereco.ref||"").slice(0,160)}
+      : (snap.entrega&&snap.F
+      ? {rua:String(snap.F.rua||"").slice(0,160),
+         bairro:String(snap.F.bairro||"").slice(0,80),
+         ref:String(snap.F.ref||"").slice(0,160)} : null),
     pagamento:pag,
     /* troco NaN/Infinity nunca vai no payload (servidor também recusa) */
     troco_para:(troco!=null&&isFinite(troco))?troco:null,
-    cupom:snap.cupom||null, obs:snap.obs||(snap.F?snap.F.obs:"")||"",
+    cupom:snap.cupom||null, obs:String(snap.obs||(snap.F?snap.F.obs:"")||"").slice(0,200),
     prepedido_para:snap.prePedidoISO||snap.prepedido_para||
       (snap.prePedido?prepedidoISO(snap.prePedido):null),
     idempotencia_key:snap.idempotenciaKey||snap.idempotencia_key||null,
-    itens:(snap.itens||snap.cart||[]).map(function(l){ return { item_id:l.itemId, qtd:l.qtd, obs:l.obs||"",
+    itens:(snap.itens||snap.cart||[]).map(function(l){ return { item_id:l.itemId, qtd:l.qtd, obs:String(l.obs||"").slice(0,140),
       opcoes:Object.keys(l.opcaoIds||{}).reduce(function(a,g){
         (l.opcaoIds[g]||[]).forEach(function(o){ a.push({grupo:g,opcao:o}); }); return a; },[]) }; }) };
 }
@@ -2717,7 +2753,8 @@ function backendCarregarPedidos(forcar){
     var proprios=S.orders.filter(function(o){
       return !o.servidor&&o.codigoAcompanhamento&&
         !rows.some(function(p){return p.id===o.id;}); });
-    S.orders=rows.map(function(p){ return {
+    var locaisPorId={}; S.orders.forEach(function(o){ locaisPorId[o.id]=o; });
+    S.orders=rows.map(function(p){ var loc=locaisPorId[p.id]||{}; return {
       id:p.id, num:+p.num, criadoEm:p.created_at, servidor:true,
       codigoAcompanhamento:p.codigo_acompanhamento||"", status:p.status, tipo:p.tipo,
       prePedido:p.prepedido_para?new Date(p.prepedido_para).toLocaleString("pt-BR"):"",
@@ -2734,7 +2771,8 @@ function backendCarregarPedidos(forcar){
           obs:i.obs||""}; }),
       subtotal:+p.subtotal,desconto:+p.desconto,taxa:+p.taxa,total:+p.total,
       cupom:p.cupom_codigo||"",obs:p.obs||"",historico:p.historico||[],
-      motivoCancelamento:p.status==="cancelado"?"Cancelado":"" }; }).concat(proprios);
+      entregador:loc.entregador||"",
+      motivoCancelamento:p.status==="cancelado"?(loc.motivoCancelamento||"Cancelado"):"" }; }).concat(proprios);
     var digitando=/INPUT|TEXTAREA|SELECT/.test(
       document.activeElement&&document.activeElement.tagName||"");
     var assinatura=JSON.stringify(rows);
