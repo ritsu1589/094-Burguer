@@ -634,7 +634,7 @@ function defaultState(){
 var S;
 try{ S = JSON.parse(localStorage.getItem(LS_KEY)) || defaultState(); }
 catch(e){ S = defaultState(); }
-(function normalizarEstado(){
+function normalizarEstado(){
   var d=defaultState();
   if(!S || typeof S!=="object" || Array.isArray(S)) S=d;
   S.config=Object.assign({},d.config,S.config||{});
@@ -717,7 +717,8 @@ catch(e){ S = defaultState(); }
   S.cart=S.cart.filter(function(l){ var k=l.itemId||l.nome||"";
     var resta=20-(tetoItem[k]||0); if(resta<=0) return false;
     l.qtd=Math.min(l.qtd,resta); tetoItem[k]=(tetoItem[k]||0)+l.qtd; return true; });
-})();
+}
+normalizarEstado();
 function save(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(S)); }catch(e){} }
 
 function items(){
@@ -829,6 +830,44 @@ function lojaAberta(){
   var a=toMin(S.config.abre), f=toMin(S.config.fecha);
   return f>a ? (now>=a && now<f) : (now>=a || now<f);
 }
+/* Slots de pré-pedido: primeiro slot >= preparoMin (da abertura e de
+   agora; pausada = 60min) — antes oferecia "assim que abrir"/+10min e o
+   servidor recusava por antecedência. Slots de 30 em 30 a partir do
+   primeiro válido, sem passar do fechamento. */
+function horariosPrepedido(agora){
+  agora=agora?new Date(agora):new Date();
+  var c=S.config, prep=Math.max(0,+c.preparoMin||0);
+  var ante=c.pausado?Math.max(60,prep):prep;
+  var a=toMin(c.abre), f=toMin(c.fecha);
+  function emMin(base,min){ var d=new Date(base); d.setHours(0,0,0,0);
+    d.setMinutes(min); return d; }
+  var nowMin=agora.getHours()*60+agora.getMinutes();
+  var dentro = f>a ? (nowMin>=a&&nowMin<f) : (nowMin>=a||nowMin<f);
+  var abertura, fechamento;
+  if(f===a){ abertura=emMin(agora,a); fechamento=new Date(abertura.getTime()+1440*60000); }
+  else if(dentro){
+    abertura = nowMin>=a ? emMin(agora,a) : emMin(agora,a-1440);
+    fechamento = f>a ? emMin(agora,f) : emMin(agora,nowMin>=a?f+1440:f);
+  } else if(f>a && nowMin<a){ abertura=emMin(agora,a); fechamento=emMin(agora,f); }
+  else { abertura=emMin(agora,a+1440);
+         fechamento=emMin(agora,(f>a?f:f+1440)+1440); }
+  var primeiro=new Date(Math.max(
+    agora.getTime()+ante*60000,
+    dentro?0:abertura.getTime()+prep*60000));
+  primeiro.setSeconds(0,0);
+  if(primeiro.getTime()<=agora.getTime()+ante*60000-1)
+    primeiro=new Date(primeiro.getTime()+60000);
+  if(primeiro>=fechamento){ /* não cabe hoje: próximo período */
+    abertura=new Date(abertura.getTime()+1440*60000);
+    fechamento=new Date(fechamento.getTime()+1440*60000);
+    primeiro=new Date(abertura.getTime()+prep*60000);
+  }
+  var hs=[];
+  for(var k=0;k<5;k++){ var t=new Date(primeiro.getTime()+k*30*60000);
+    if(t>=fechamento) break;
+    hs.push(("0"+t.getHours()).slice(-2)+"h"+("0"+t.getMinutes()).slice(-2)); }
+  return hs;
+}
 function renderStatus(){
   var box=$("statusBox"), c=S.config;
   $("addrChip").textContent=c.endereco; $("footAddr").textContent=c.endereco;
@@ -918,6 +957,34 @@ function initForm(){ F.nome=String(S.cliente.nome||""); F.fone=String(S.cliente.
   F.rua=String(S.cliente.rua||""); F.bairro=String(S.cliente.bairro||""); F.ref=String(S.cliente.ref||""); }
 initForm();
 
+var precoAviso="";
+function unitAtual(l){
+  var it=l.itemId?byId(l.itemId):null;
+  if(!it) return l.unit;
+  var u=it.preco, temIds=false;
+  for(var g in (l.opcaoIds||{})) (l.opcaoIds[g]||[]).forEach(function(oid){
+    temIds=true;
+    var grp=GROUPS[g]; if(!grp) return;
+    var o=grp.opcoes.filter(function(x){return x.id===oid;})[0];
+    if(o) u+=o.preco;
+  });
+  if(!temIds && l.opcoes) l.opcoes.forEach(function(r){
+    var m=String(r).match(/\+R\$\s*([0-9]+(?:[.,][0-9]{2})?)/);
+    if(m) u+=parseFloat(m[1].replace(",","."));
+  });
+  return Math.round(u*100)/100;
+}
+function atualizarPrecosSacola(){
+  var mudaram=[];
+  S.cart.forEach(function(l){
+    var u=unitAtual(l);
+    if(u!==l.unit){ mudaram.push(l.nome+" "+brl(l.unit)+" → "+brl(u)); l.unit=u; }
+    var it=l.itemId?byId(l.itemId):null; if(it) l.nome=it.nome;
+  });
+  if(mudaram.length){ precoAviso="Preço atualizado pelo cardápio atual: "+mudaram.join("; ")+". Confira o total.";
+    save(); }
+  if(!S.cart.length) precoAviso="";
+}
 function subtotal(){ var s=0; S.cart.forEach(function(l){s+=l.unit*l.qtd;}); return Math.round(s*100)/100; }
 function qtdTotal(){ var s=0; S.cart.forEach(function(l){s+=l.qtd;}); return s; }
 function couponByCode(code){ code=String(code||"").trim().toUpperCase();
@@ -939,6 +1006,7 @@ function validateCoupon(code, sub){
 }
 var cupomAviso="";
 function totals(){
+  atualizarPrecosSacola();
   var sub=subtotal(), desconto=0, entregaGratis=false, cupomMsg="";
   if(S.cupomAplicado){
     var v=validateCoupon(S.cupomAplicado, sub);
@@ -955,7 +1023,7 @@ function totals(){
   if(entrega && qtdTotal()>0)
     taxa=(entregaGratis || sub>=S.config.gratisAcima) ? 0 : S.config.taxa;
   var total=Math.max(0, Math.round((sub-desconto+taxa)*100)/100);
-  return {sub:sub,desconto:desconto,taxa:taxa,total:total,entregaGratis:entregaGratis,cupomMsg:cupomMsg};
+  return {sub:sub,desconto:desconto,taxa:taxa,total:total,entregaGratis:entregaGratis,cupomMsg:cupomMsg,precoMsg:precoAviso};
 }
 function refreshCartbar(){
   var q=qtdTotal(), t=totals();
@@ -1155,7 +1223,8 @@ function quickAdd(id){
 
 /* ---------- checkout em passos ---------- */
 function totalsHTML(t){
-  return '<div class="totals">'+
+  return (t.precoMsg?'<p class="err" style="display:block">'+esc(t.precoMsg)+'</p>':'')+
+    '<div class="totals">'+
     '<div class="row"><span>Subtotal</span><span>'+brl(t.sub)+'</span></div>'+
     (t.desconto?'<div class="row"><span>Cupom '+esc(S.cupomAplicado)+'</span><span class="free">− '+brl(t.desconto)+'</span></div>':'')+
     '<div class="row"><span>'+(entrega?"Taxa do motoboy":"Retirada na loja")+'</span>'+
@@ -1241,11 +1310,8 @@ function renderStep(){
           '<p class="hint">Seu endereço fica salvo neste aparelho pra recompra em um toque. Taxa de demonstração: '+brl(S.config.taxa)+' (grátis acima de '+brl(S.config.gratisAcima)+').</p>'
         : '<p class="hint" style="margin-top:12px">Retire em: <b style="color:var(--gold2)">'+esc(S.config.endereco)+'</b>. Avisamos aqui quando estiver pronto.</p>')+
       (lojaAberta()?'':'<label class="f">Pré-pedido pra que horas?<select id="fHora">'+
-        (function(){ var hs=["Assim que abrir"], ini=toMin(S.config.abre), fim=toMin(S.config.fecha);
-          if(fim<=ini) fim+=1440; /* fecha depois da meia-noite */
-          var slot=Math.ceil((ini+1)/30)*30;
-          for(var k=0;k<5 && slot+k*30<=fim;k++){ var m=slot+k*30;
-            hs.push(("0"+Math.floor(m/60)%24).slice(-2)+"h"+("0"+m%60).slice(-2)); }
+        (function(){ var hs=horariosPrepedido();
+          if(hs.indexOf(F.hora)<0) F.hora=hs[0]||"";
           return hs; })().map(function(h){
           return '<option '+(F.hora===h?"selected":"")+'>'+h+'</option>'; }).join("")+'</select></label>')+
       totalsHTML(t);
@@ -1269,8 +1335,8 @@ function renderStep(){
     var pixHtml="";
     if(formaPag==="pix"){
       if(pixOk){
-        pixHtml='<div class="pixbox"><p class="okmsg" style="font-size:16px;margin:0">✓ Pix confirmado (demonstração)</p>'+
-          '<p class="hint">Numa loja real, a confirmação chega sozinha pelo banco. Aqui foi simulada — nenhum valor foi cobrado.</p></div>';
+        pixHtml='<div class="pixbox"><p class="okmsg" style="font-size:16px;margin:0">✓ Simulação de Pix registrada (demonstração)</p>'+
+          '<p class="hint">Isto é só uma simulação: nenhum valor foi cobrado e o pedido fica aguardando confirmação da loja. Numa loja real, a confirmação chega pelo banco.</p></div>';
       } else if(pixCode){
         var restam=Math.max(0,Math.ceil((pixEnds-Date.now())/1000));
         pixHtml='<div class="pixbox"><span class="tag" style="background:var(--gold);color:#1c1305;font-size:11px;font-weight:800;letter-spacing:.1em;padding:4px 9px;border-radius:6px">PIX DE DEMONSTRAÇÃO — NÃO PAGUE</span>'+
@@ -1311,7 +1377,7 @@ function renderStep(){
     var sim=$("simPix"); if(sim) sim.onclick=function(){
       if(pixValor!==totals().total){ pixCode=""; pixValor=null; renderStep();
         return setErr("O total mudou depois de gerar o Pix — gere um novo Pix pro valor atual."); }
-      pixOk=true; renderStep(); toast("Pix confirmado (demonstração)"); };
+      pixOk=true; renderStep(); toast("Simulação de Pix registrada — aguardando confirmação da loja"); };
     if($("qrGrid")) drawFakeQR(pixCode);
     var trocoInp=$("fTroco");
     function paintTroco(){
@@ -1335,7 +1401,7 @@ function renderStep(){
 
   if(step===4){
     var trocoParaRev=formaPag==="dinheiro"?parseTroco(F.troco):null;
-    var formaNome={pix:"Pix online (demonstração) — já confirmado",
+    var formaNome={pix:"Pix (demonstração) — simulação, aguardando confirmação da loja",
       dinheiro:"Dinheiro"+(trocoParaRev?" · troco pra "+brl(trocoParaRev)+
         " (recebe "+brl(Math.max(0,Math.round((trocoParaRev-t.total)*100)/100))+" de troco)":" · valor trocado"),
       maquininha:"Maquininha (crédito/débito)"}[formaPag];
@@ -1383,6 +1449,51 @@ function drawFakeQR(seed){
 }
 
 /* ---------- criar pedido ---------- */
+var idemCheckout={sig:"",id:""};
+function novoUUID(){
+  if(window.crypto&&crypto.randomUUID) return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g,function(c){
+    var r=Math.random()*16|0, v=c==="x"?r:(r&0x3|0x8); return v.toString(16); });
+}
+function chaveIdempotencia(snap,t){
+  var sig=JSON.stringify([snap.formaPag,snap.entrega,snap.F,snap.cupom,snap.cart,snap.prePedido,t.total]);
+  if(idemCheckout.sig!==sig) idemCheckout={sig:sig,id:novoUUID()};
+  return idemCheckout.id;
+}
+/* Pré-pedido "18h20"/"Assim que abrir" -> ISO com fuso (UTC via toISOString),
+   na data da próxima abertura/slot. */
+function prepedidoISO(horaTxt){
+  var agora=new Date();
+  function emData(base,hh,mm){ var d=new Date(base); d.setHours(hh,mm,0,0); return d; }
+  var abre=String(S.config.abre||"18:00").split(":");
+  var alvo;
+  var m=String(horaTxt||"").match(/^(\d{1,2})h(\d{2})$/);
+  if(m) alvo=emData(agora,+m[1],+m[2]);
+  else { alvo=emData(agora,+abre[0],+abre[1]||0);
+    alvo=new Date(alvo.getTime()+Math.max(0,+S.config.preparoMin||0)*60000); }
+  if(alvo<=agora) alvo.setDate(alvo.getDate()+1);
+  return alvo.toISOString();
+}
+/* Duas abas: sem isto, a aba velha salva por cima e apaga pedido da outra. */
+var estadoExternoPendente=null;
+function aplicarEstadoExterno(json){
+  try{
+    var novo=JSON.parse(json);
+    if(!novo||typeof novo!=="object") return false;
+    S=novo; normalizarEstado();
+    renderMenu(); refreshCartbar(); renderStatus();
+    var digitando=/INPUT|TEXTAREA|SELECT/.test(document.activeElement&&document.activeElement.tagName||"");
+    if($("cartOverlay").classList.contains("show") && !digitando) renderStep();
+    if($("trackOverlay").classList.contains("show")) renderTracking();
+    if(typeof panelOpen!=="undefined"&&panelOpen&&panelLogged) renderPanel();
+    return true;
+  }catch(e){ return false; }
+}
+window.addEventListener("storage",function(e){
+  if(e.key!==LS_KEY||!e.newValue) return;
+  if(placing){ estadoExternoPendente=e.newValue; return; }
+  aplicarEstadoExterno(e.newValue);
+});
 function placeOrder(){
   if(placing) return;
   var cupomAntes=S.cupomAplicado;
@@ -1407,17 +1518,41 @@ function placeOrder(){
   var snap={formaPag:formaPag, entrega:entrega, pixOk:pixOk,
     F:JSON.parse(JSON.stringify(F)), cupom:S.cupomAplicado||"",
     cart:JSON.parse(JSON.stringify(S.cart)), prePedido:lojaAberta()?"":F.hora};
+  snap.prePedidoISO=snap.prePedido?prepedidoISO(snap.prePedido):null;
+  snap.idempotenciaKey=chaveIdempotencia(snap,t);
   placing=true; renderStep();
-  setTimeout(function(){
-    var num=proxNumPedido();
+  if(typeof BACKEND_094!=="undefined" && BACKEND_094.ativo){
+    /* Backend ligado: só limpa a sacola depois que o servidor confirma.
+       Erro de rede/servidor mantém sacola e checkout pra tentar de novo
+       com a MESMA chave de idempotência (não duplica se a resposta se perdeu). */
+    backendCriarPedido(snap).then(function(resp){
+      finalizarPedido(snap,t,resp||{});
+    },function(err){
+      placing=false; step=4; renderStep();
+      setErr("Não consegui enviar o pedido ("+((err&&err.message)||"erro de conexão")+
+        "). Sua sacola continua aqui — confira a internet e toque em Confirmar de novo.");
+    });
+    return;
+  }
+  setTimeout(function(){ finalizarPedido(snap,t,null); }, 650);
+}
+function finalizarPedido(snap,t,servidor){
+    if(estadoExternoPendente){ aplicarEstadoExterno(estadoExternoPendente); estadoExternoPendente=null; }
+    var num=servidor&&servidor.num?+servidor.num:proxNumPedido();
+    if(servidor){ /* total/num/código oficiais vêm do servidor */
+      if(servidor.subtotal!=null) t={sub:+servidor.subtotal,desconto:+servidor.desconto||0,
+        taxa:+servidor.taxa||0,total:+servidor.total};
+      if(num>=(S.proxPedidoNum||0)) S.proxPedidoNum=num+1;
+    }
     var formaNome={pix:"Pix (demonstração)",dinheiro:"Dinheiro",maquininha:"Maquininha"}[snap.formaPag];
     var order={
-      id:"p"+Date.now().toString(36)+Math.random().toString(36).slice(2,7), num:num, criadoEm:new Date().toISOString(),
+      id:(servidor&&servidor.id)||("p"+Date.now().toString(36)+Math.random().toString(36).slice(2,7)), num:num, criadoEm:new Date().toISOString(),
+      codigoAcompanhamento:(servidor&&servidor.codigo)||"", idempotenciaKey:snap.idempotenciaKey||"",
       status:"recebido", tipo:snap.entrega?"entrega":"retirada",
       prePedido:snap.prePedido,
       cliente:{nome:snap.F.nome.trim(), fone:snap.F.fone.trim()},
       endereco:snap.entrega?{rua:snap.F.rua.trim(),bairro:snap.F.bairro.trim(),ref:snap.F.ref.trim()}:null,
-      pagamento:{forma:formaNome, pago:snap.formaPag==="pix"&&snap.pixOk,
+      pagamento:{forma:formaNome, pago:false, /* Pix aqui é demonstração: nunca nasce pago */
         troco:snap.formaPag==="dinheiro"?snap.F.troco:"",
         trocoPara:snap.formaPag==="dinheiro"?parseTroco(snap.F.troco):null,
         trocoValor:(snap.formaPag==="dinheiro"&&parseTroco(snap.F.troco)!=null)
@@ -1438,8 +1573,8 @@ function placeOrder(){
     $("cartOverlay").classList.remove("show");
     beep(); toast("Pedido #"+fmtNum(num)+" recebido!");
     openTracking(order.id);
+    precoAviso=""; idemCheckout={sig:"",id:""};
     if(panelOpen) renderPanel();
-  }, 650);
 }
 function orderWhatsText(o){
   var linhas=[(o.prePedido?"*PRÉ-PEDIDO":"*PEDIDO")+" #"+fmtNum(o.num)+" — 094 BURGUER*",""];
@@ -1455,7 +1590,7 @@ function orderWhatsText(o){
   if(o.endereco){ linhas.push("Entrega: "+o.endereco.rua+" — "+o.endereco.bairro);
     if(o.endereco.ref) linhas.push("Referência: "+o.endereco.ref); }
   if(o.prePedido) linhas.push("Pré-pedido pra: "+o.prePedido);
-  linhas.push("Pagamento: "+o.pagamento.forma+(o.pagamento.pago?" (já pago)":"")+
+  linhas.push("Pagamento: "+o.pagamento.forma+(/Pix/.test(o.pagamento.forma)?" (Pix demonstração — aguardando confirmação da loja, não é pagamento real)":(o.pagamento.pago?" (já pago)":""))+
     trocoTexto(o).replace(" · "," (")+(trocoTexto(o)?")":""));
   if(o.obs) linhas.push("Obs: "+o.obs);
   return linhas.join("\n");
@@ -1502,7 +1637,7 @@ function renderTracking(){
     (o.desconto?'<div class="row"><span>Cupom '+esc(o.cupom)+'</span><span class="free">− '+brl(o.desconto)+'</span></div>':'')+
     '<div class="row"><span>'+(o.tipo==="entrega"?"Taxa do motoboy":"Retirada")+'</span><span>'+brl(o.taxa)+'</span></div>'+
     '<div class="row grand"><span>Total</span><b>'+brl(o.total)+'</b></div></div>'+
-    '<p class="hint">'+esc(o.pagamento.forma)+(o.pagamento.pago?" · pago ✓":" · pagar "+(o.tipo==="entrega"?"na entrega":"na retirada"))+esc(trocoTexto(o))+
+    '<p class="hint">'+esc(o.pagamento.forma)+(/Pix/.test(o.pagamento.forma)?" · Pix demonstração — aguardando confirmação da loja":(o.pagamento.pago?" · pago ✓":" · pagar "+(o.tipo==="entrega"?"na entrega":"na retirada")))+esc(trocoTexto(o))+
     (o.endereco?'<br>Entrega: '+esc(o.endereco.rua)+" — "+esc(o.endereco.bairro):"")+'</p>'+
     '<a class="send" style="text-decoration:none" target="_blank" rel="noopener" href="https://wa.me/'+WHATS+'?text='+encodeURIComponent(orderWhatsText(o))+'">'+
     '<svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm5.4 14.1c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1.1 2.2 1.4 2.5 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.1Z"/></svg>'+
@@ -1627,16 +1762,23 @@ function renderPanel(resetScroll){
       '<label class="f">Quem está entrando?<select id="pRole">'+
       '<option value="gerente">Gerente / dono</option><option value="atendente">Atendente</option>'+
       '<option value="cozinha">Cozinha</option><option value="entregador">Entregador</option></select></label>'+
-      '<label class="f">Senha<input id="pPass" type="password" placeholder="Senha da demonstração: 094"></label>'+
+      '<label class="f">Senha<input id="pPass" type="password" placeholder="Senha do servidor ou 094 (demo local)"></label>'+
       '<p class="err" id="pErr"></p>'+
       '<button class="goldbtn" type="button" id="pLogin">Entrar na gerência</button></div>';
     $("pBack").onclick=closePanel;
     $("pLogin").onclick=function(){
-      if($("pPass").value!=="094"){ var e=$("pErr");
-        e.textContent="Senha incorreta. Na demonstração, a senha é 094."; e.style.display="block"; return; }
-      panelRole=$("pRole").value; panelLogged=true;
-      panelTab=ROLE_TABS[panelRole][0]; orderCat="aceitar"; renderPanel(true);
-      toast("Bem-vindo(a) à gerência · "+panelRole);
+      var senha=$("pPass").value;
+      function entrar(servidor){
+        panelRole=$("pRole").value; panelLogged=true;
+        panelTab=ROLE_TABS[panelRole][0]; orderCat="aceitar"; renderPanel(true);
+        toast(servidor?"Gerência conectada ao servidor":"Bem-vindo(a) à gerência · "+panelRole+" (demo local — pedidos reais exigem a senha do servidor)");
+        if(servidor) backendCarregarPedidos();
+      }
+      if(senha==="094"){ entrar(false); return; }
+      /* senha diferente da demo = tenta login real do dono no Supabase Auth */
+      backendLoginDono(senha).then(function(){ entrar(true); },function(){
+        var e=$("pErr"); e.textContent="Senha incorreta. Demo local: 094 · servidor: senha do lojista@094burguer.app.";
+        e.style.display="block"; });
     };
     page.scrollTop=keepScroll;
     return;
@@ -2154,10 +2296,12 @@ setInterval(function(){
   if(panelOpen && panelLogged) renderPanel();
 },30000);
 
-/* ===== Backend 094 (Supabase) — DESLIGADO até o Thiago decidir a conta =====
-   Ligar = preencher url+anonKey e ativo:true. Sem pagamento real nesta fase:
+/* ===== Backend 094 (Supabase) — LIGADO 22/12/2026 (projeto 094-burguer) =====
+   Pedido do cliente vai pro servidor; painel lê pedidos reais após login do dono. Sem pagamento real nesta fase:
    dinheiro / maquininha / pix_demo. O servidor recalcula o total. */
-var BACKEND_094 = { ativo:false, url:"", anonKey:"" };
+var BACKEND_094 = { ativo:true, url:"https://segnttagccpskhabzilh.supabase.co", anonKey:"sb_publishable_4VF93c26gLv7Cl-KRw_10w_hI1HgbLu", accessToken:(typeof sessionStorage!=="undefined"&&sessionStorage.getItem("094_dono_token"))||"", checkoutUrl:"", turnstileToken:"" };
+/* accessToken = JWT do login do dono (Supabase Auth) quando o painel ligar;
+   funções dono_* recusam anon — dono é por user_id na tabela donos. */
 function backendPayload(snap){
   /* aceita o pedido montado (cliente/pagamento/itens) ou o snapshot do
      placeOrder (F/formaPag/cart) — quem ligar o backend pode passar
@@ -2165,34 +2309,98 @@ function backendPayload(snap){
   var cli=snap.cliente||{nome:snap.F?snap.F.nome:"",fone:snap.F?snap.F.fone:""};
   var pag=snap.pagamento
     ? (snap.pagamento.forma==="Dinheiro"?"dinheiro":
-       /Maquininha/.test(snap.pagamento.forma)?"maquininha":"pix_demo")
+       /Maquininha/.test(snap.pagamento.forma)?"maquininha":
+       /balc/i.test(snap.pagamento.forma)?"balcao":"pix_demo")
     : (snap.formaPag==="dinheiro"?"dinheiro":
        snap.formaPag==="maquininha"?"maquininha":"pix_demo");
+  var troco=snap.pagamento?(snap.pagamento.trocoPara!=null?+snap.pagamento.trocoPara:null)
+    :(snap.F?parseTroco(snap.F.troco):null);
   return { tipo:snap.tipo||(snap.entrega?"entrega":"retirada"),
     nome:cli.nome, fone:String(cli.fone||"").replace(/\D/g,""),
     endereco:snap.endereco||(snap.entrega&&snap.F
       ? {rua:snap.F.rua,bairro:snap.F.bairro,ref:snap.F.ref} : null),
     pagamento:pag,
-    troco_para:snap.pagamento?(snap.pagamento.trocoPara||null)
-      :(snap.F?parseTroco(snap.F.troco):null),
+    /* troco NaN/Infinity nunca vai no payload (servidor também recusa) */
+    troco_para:(troco!=null&&isFinite(troco))?troco:null,
     cupom:snap.cupom||null, obs:snap.obs||(snap.F?snap.F.obs:"")||"",
-    prepedido_para:null, /* prePedido atual é texto ("18:20"); converter ao ligar */
+    prepedido_para:snap.prePedidoISO||snap.prepedido_para||
+      (snap.prePedido?prepedidoISO(snap.prePedido):null),
+    idempotencia_key:snap.idempotenciaKey||snap.idempotencia_key||null,
     itens:(snap.itens||snap.cart||[]).map(function(l){ return { item_id:l.itemId, qtd:l.qtd, obs:l.obs||"",
       opcoes:Object.keys(l.opcaoIds||{}).reduce(function(a,g){
         (l.opcaoIds[g]||[]).forEach(function(o){ a.push({grupo:g,opcao:o}); }); return a; },[]) }; }) };
 }
-function backendRpc(fn, body){
+function backendRpc(fn, body, token){
   return fetch(BACKEND_094.url.replace(/\/$/,"")+"/rest/v1/rpc/"+fn, {
     method:"POST",
     headers:{ "Content-Type":"application/json", apikey:BACKEND_094.anonKey,
-              Authorization:"Bearer "+BACKEND_094.anonKey },
+              Authorization:"Bearer "+(token||BACKEND_094.anonKey) },
     body:JSON.stringify(body)
   }).then(function(r){ return r.json().then(function(j){
     if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
 }
-function backendCriarPedido(snap){ return backendRpc("criar_pedido",{p:backendPayload(snap)}); }
+function backendCriarPedido(snap){
+  /* Com checkoutUrl (Edge Function Turnstile+IP), criar pedido passa por ela;
+     sem ela, RPC direto (só enquanto a flag do banco checkout_via_edge=false). */
+  if(BACKEND_094.checkoutUrl){
+    return fetch(BACKEND_094.checkoutUrl,{ method:"POST",
+      headers:{ "Content-Type":"application/json", apikey:BACKEND_094.anonKey,
+                Authorization:"Bearer "+BACKEND_094.anonKey },
+      body:JSON.stringify({ p:backendPayload(snap),
+                            turnstile_token:BACKEND_094.turnstileToken||"" })
+    }).then(function(r){ return r.json().then(function(j){
+      if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
+  }
+  return backendRpc("criar_pedido",{p:backendPayload(snap)});
+}
 function backendAcompanhar(codigo){ return backendRpc("acompanhar_pedido",{p_codigo:codigo}); }
 function backendCancelar(codigo){ return backendRpc("cancelar_pedido",{p_codigo:codigo}); }
+/* Dono (painel, quando ligar): exige JWT do dono em BACKEND_094.accessToken.
+   Status 'retirado' = pronto+retirada, mesmo nome do front. pago_em só daqui. */
+function backendDonoMudarStatus(id,status){
+  return backendRpc("dono_mudar_status",{p_id:id,p_status:status},BACKEND_094.accessToken); }
+function backendDonoMarcarPago(id,pago){
+  return backendRpc("dono_marcar_pago",{p_id:id,p_pago:pago!==false},BACKEND_094.accessToken); }
+function backendDonoPedidoManual(snap){
+  return backendRpc("dono_criar_pedido_manual",{p:backendPayload(snap)},BACKEND_094.accessToken); }
+
+function backendLoginDono(senha){
+  return fetch(BACKEND_094.url+"/auth/v1/token?grant_type=password",{method:"POST",
+    headers:{"Content-Type":"application/json",apikey:BACKEND_094.anonKey},
+    body:JSON.stringify({email:"lojista@094burguer.app",password:senha})
+  }).then(function(r){ return r.json().then(function(j){
+    if(!r.ok||!j.access_token) throw new Error("login recusado");
+    BACKEND_094.accessToken=j.access_token;
+    try{ sessionStorage.setItem("094_dono_token",j.access_token); }catch(e){}
+    return j; }); });
+}
+function backendCarregarPedidos(){
+  if(!BACKEND_094.accessToken) return Promise.resolve(0);
+  var h={apikey:BACKEND_094.anonKey,Authorization:"Bearer "+BACKEND_094.accessToken};
+  return fetch(BACKEND_094.url+"/rest/v1/pedidos?select=*&order=created_at.desc&limit=200",{headers:h})
+  .then(function(r){ return r.json(); }).then(function(rows){
+    if(!Array.isArray(rows)) throw new Error("sem acesso");
+    return fetch(BACKEND_094.url+"/rest/v1/pedido_itens?select=*&order=id",{headers:h})
+    .then(function(r){ return r.json(); }).then(function(itens){
+      var porPedido={}; (itens||[]).forEach(function(i){ (porPedido[i.pedido_id]=porPedido[i.pedido_id]||[]).push(i); });
+      var formaNome={dinheiro:"Dinheiro",maquininha:"Maquininha",pix_demo:"Pix (demonstração)",balcao:"Balcão"};
+      S.orders=rows.map(function(p){ return {
+        id:p.id, num:+p.num, criadoEm:p.created_at, servidor:true,
+        codigoAcompanhamento:p.codigo_acompanhamento||"", status:p.status, tipo:p.tipo,
+        prePedido:p.prepedido_para?new Date(p.prepedido_para).toLocaleString("pt-BR"):"",
+        cliente:{nome:p.cliente_nome,fone:p.cliente_fone}, endereco:p.endereco||null,
+        pagamento:{forma:formaNome[p.pagamento_forma]||p.pagamento_forma,pago:!!p.pago_em,
+          trocoPara:p.troco_para!=null?+p.troco_para:null,
+          trocoValor:p.troco_para!=null?Math.max(0,Math.round((+p.troco_para-+p.total)*100)/100):null},
+        itens:(porPedido[p.id]||[]).map(function(i){ return {itemId:i.item_id,nome:i.nome,qtd:i.qtd,unit:+i.unit,
+          opcoes:(i.opcoes||[]).map(function(o){return o.nome;}),opcaoIds:{},obs:i.obs||""}; }),
+        subtotal:+p.subtotal,desconto:+p.desconto,taxa:+p.taxa,total:+p.total,
+        cupom:p.cupom_codigo||"",obs:p.obs||"",historico:p.historico||[] }; });
+      if(panelOpen&&panelLogged) renderPanel();
+      return rows.length;
+    });
+  }).catch(function(e){ toast("Não consegui ler pedidos do servidor ("+e.message+")"); return 0; });
+}
 
 refreshAll();
 </script>
