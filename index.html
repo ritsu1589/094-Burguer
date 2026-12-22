@@ -2764,13 +2764,15 @@ function backendCriarPedido(snap){
   /* Com checkoutUrl (Edge Function Turnstile+IP), criar pedido passa por ela;
      sem ela, RPC direto (só enquanto a flag do banco checkout_via_edge=false). */
   if(BACKEND_094.checkoutUrl){
+    /* Edge deployada: CORS só libera content-type (apikey/Authorization
+       derrubam o preflight = "Failed to fetch"); ela é --no-verify-jwt
+       e não precisa dessas chaves. Erro vem em j.error ou j.message. */
     return fetch(BACKEND_094.checkoutUrl,{ method:"POST",
-      headers:{ "Content-Type":"application/json", apikey:BACKEND_094.anonKey,
-                Authorization:"Bearer "+BACKEND_094.anonKey },
+      headers:{ "Content-Type":"application/json" },
       body:JSON.stringify({ p:backendPayload(snap),
-                            turnstile_token:(snap&&snap.turnstileToken)||BACKEND_094.turnstileToken||"" })
+        turnstile_token:(snap&&snap.turnstileToken)||BACKEND_094.turnstileToken||"" })
     }).then(function(r){ return r.json().catch(function(){return {};}).then(function(j){
-      if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
+      if(!r.ok) throw new Error((j&&(j.message||j.error))||"Erro no servidor"); return j; }); });
   }
   return backendRpc("criar_pedido",{p:backendPayload(snap)});
 }
