@@ -233,6 +233,8 @@ label.f textarea{min-height:64px;resize:vertical}
 .review{border:1px solid var(--line);background:var(--card);border-radius:14px;padding:13px 15px;margin-top:12px;
   font-size:14px;line-height:1.65;font-weight:600}
 .review b{color:var(--gold2)}
+.tsbox{margin-top:12px;display:flex;justify-content:center;min-height:0}
+.tsbox:empty{margin-top:0}
 /* acompanhamento */
 .timeline{margin:18px 0 4px}
 .timeline .t{display:flex;gap:13px;position:relative;padding-bottom:20px}
@@ -1261,7 +1263,88 @@ function lineHTML(l,i,editable){
 }
 function setErr(msg){ var e=$("formErr"); e.textContent=msg||""; e.style.display=msg?"block":"none"; }
 
+/* ===== Turnstile (captcha anti-flood) — v021 =====
+   Widget só no passo 4, aparência interaction-only (invisível pro cliente
+   normal; só aparece se a Cloudflare pedir interação). Token é de uso
+   único: nasce a cada montagem do passo 4, é consumido no clique de
+   confirmar e NUNCA reaproveitado — erro no envio redesenha o passo 4,
+   que monta widget novo e gera token novo pra próxima tentativa. */
+var tsWidgetId=null, tsToken="", tsGen=0, tsScriptPromise=null, tsErro="";
+function turnstileAtivo(){
+  return typeof BACKEND_094!=="undefined"&&BACKEND_094.ativo&&
+    !!BACKEND_094.checkoutUrl&&!!BACKEND_094.turnstileSitekey;
+}
+function limparTurnstile(){
+  tsGen++; tsToken=""; tsErro="";
+  if(tsWidgetId!==null&&window.turnstile&&turnstile.remove){
+    try{ turnstile.remove(tsWidgetId); }catch(e){}
+  }
+  tsWidgetId=null;
+  if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken="";
+}
+function carregarTurnstile(){
+  if(window.turnstile&&turnstile.render) return Promise.resolve();
+  if(tsScriptPromise) return tsScriptPromise;
+  tsScriptPromise=new Promise(function(resolve,reject){
+    var sc=document.createElement("script");
+    sc.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    sc.async=true; sc.defer=true;
+    sc.onload=function(){ resolve(); };
+    sc.onerror=function(){ tsScriptPromise=null; reject(new Error("script")); };
+    document.head.appendChild(sc);
+  });
+  return tsScriptPromise;
+}
+function montarTurnstile(){
+  var box=$("ts"); if(!box||!turnstileAtivo()||placing) return;
+  var gen=++tsGen; tsToken=""; tsErro="";
+  if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken="";
+  box.innerHTML='<p class="hint" style="margin:0">Confirmando que você não é um robô…</p>';
+  carregarTurnstile().then(function(){
+    if(gen!==tsGen||step!==4||placing) return;
+    var atual=$("ts"); if(!atual) return;
+    atual.innerHTML="";
+    try{
+      tsWidgetId=turnstile.render(atual,{
+        sitekey:BACKEND_094.turnstileSitekey,
+        theme:"dark", appearance:"interaction-only", size:"flexible",
+        callback:function(token){
+          if(gen!==tsGen) return;
+          tsToken=token||""; tsErro="";
+          if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken=tsToken;
+        },
+        "expired-callback":function(){
+          if(gen!==tsGen) return;
+          tsToken=""; if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken="";
+          /* token expirou (~5min): reseta pra gerar outro sem sair do passo */
+          if(step===4&&!placing&&tsWidgetId!==null&&window.turnstile&&turnstile.reset){
+            try{ turnstile.reset(tsWidgetId); }catch(e){}
+          }
+        },
+        "error-callback":function(){
+          if(gen!==tsGen) return;
+          tsToken=""; tsErro="captcha";
+          if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken="";
+          var b=$("ts");
+          if(b&&step===4&&!placing) b.innerHTML='<p class="hint" style="margin:0;color:var(--red)">Não consegui carregar a confirmação anti-robô. Confira a internet e toque em Confirmar pra tentar de novo.</p>';
+        }
+      });
+    }catch(e){
+      tsErro="captcha";
+      atual.innerHTML='<p class="hint" style="margin:0;color:var(--red)">Não consegui carregar a confirmação anti-robô. Confira a internet e toque em Confirmar pra tentar de novo.</p>';
+    }
+  },function(){
+    if(gen!==tsGen||step!==4||placing) return;
+    tsErro="captcha";
+    var b=$("ts");
+    if(b) b.innerHTML='<p class="hint" style="margin:0;color:var(--red)">Não consegui carregar a confirmação anti-robô. Confira a internet e toque em Confirmar pra tentar de novo.</p>';
+  });
+}
+
 function renderStep(){
+  /* qualquer redesenho destrói o iframe do captcha: remove limpo e
+     invalida o token velho (passo 4 remonta e gera token novo) */
+  limparTurnstile();
   setErr("");
   var titles={1:"Sua sacola",2:"Como você recebe",3:"Pagamento",4:"Confira e confirme"};
   $("cartTitle").textContent=titles[step];
@@ -1429,12 +1512,14 @@ function renderStep(){
       '<br>Pagamento: <b>'+esc(formaNome)+'</b>'+
       (F.obs?'<br>Obs: '+esc(F.obs):"")+'</div>'+
       totalsHTML(t)+
+      (turnstileAtivo()&&!placing?'<div id="ts" class="tsbox" aria-label="Confirmação anti-robô"></div>':'')+
       '<p class="hint">Ao confirmar, o pedido entra na fila da loja e você acompanha aqui, sem recarregar. Seus dados ficam só neste aparelho nesta demonstração.</p>';
     nav.innerHTML='<button class="send" type="button" id="confirmBtn" '+(placing?"disabled":"")+'>'+
       (placing?"Enviando…":"Confirmar pedido · "+brl(t.total))+'</button>'+
       '<button class="ghostbtn" type="button" id="back3">Voltar</button>';
     $("back3").onclick=function(){ if(placing) return; step=3; renderStep(); };
     $("confirmBtn").onclick=placeOrder;
+    montarTurnstile();
   }
 }
 function readStep2(){
@@ -1536,11 +1621,23 @@ function placeOrder(){
   /* Congela tudo que vai pro pedido: durante o "Enviando..." o cliente
      nao pode voltar, trocar pagamento nem mexer na sacola e mudar o
      pedido por baixo do total ja confirmado. */
-  var snap={formaPag:formaPag, entrega:entrega, pixOk:pixOk,
+  if(turnstileAtivo()&&!tsToken){
+    /* sem token não envia: se deu erro/expirou, redesenha o passo 4 pra
+       montar widget novo; se ainda está carregando, só pede pra aguardar */
+    var tinhaErro=!!tsErro;
+    if(tinhaErro){ renderStep(); }
+    return setErr(tinhaErro
+      ? "A confirmação anti-robô falhou — aguarde ela recarregar e toque em Confirmar de novo."
+      : "Aguarde a confirmação anti-robô terminar e toque em Confirmar de novo.");
+  }
+  var snap={formaPag:formaPag, entrega:entrega, pixOk:pixOk, turnstileToken:tsToken,
     F:JSON.parse(JSON.stringify(F)), cupom:S.cupomAplicado||"",
     cart:JSON.parse(JSON.stringify(S.cart)), prePedido:lojaAberta()?"":F.hora};
   snap.prePedidoISO=snap.prePedido?prepedidoISO(snap.prePedido):null;
   snap.idempotenciaKey=chaveIdempotencia(snap,t);
+  /* token de uso único consumido nesta tentativa: limpa já, pra retry
+     nunca reaproveitar (erro redesenha o passo 4 e gera outro) */
+  tsToken=""; if(typeof BACKEND_094!=="undefined") BACKEND_094.turnstileToken="";
   placing=true; renderStep();
   if(typeof BACKEND_094!=="undefined" && BACKEND_094.ativo){
     /* Backend ligado: só limpa a sacola depois que o servidor confirma.
@@ -2550,7 +2647,7 @@ setInterval(function(){
 /* ===== Backend 094 (Supabase) — LIGADO 22/12/2026 (projeto 094-burguer) =====
    Pedido do cliente vai pro servidor; painel lê pedidos reais após login do dono. Sem pagamento real nesta fase:
    dinheiro / maquininha / pix_demo. O servidor recalcula o total. */
-var BACKEND_094 = { ativo:true, url:"https://segnttagccpskhabzilh.supabase.co", anonKey:"sb_publishable_4VF93c26gLv7Cl-KRw_10w_hI1HgbLu", accessToken:"", refreshToken:"", expiresAt:0, checkoutUrl:"", turnstileToken:"" };
+var BACKEND_094 = { ativo:true, url:"https://segnttagccpskhabzilh.supabase.co", anonKey:"sb_publishable_4VF93c26gLv7Cl-KRw_10w_hI1HgbLu", accessToken:"", refreshToken:"", expiresAt:0, checkoutUrl:"https://segnttagccpskhabzilh.supabase.co/functions/v1/checkout", turnstileSitekey:"0x4AAAAAAG8I3lFow7hAFUAi", turnstileToken:"" };
 try{
   BACKEND_094.accessToken=sessionStorage.getItem("094_dono_token")||"";
   BACKEND_094.refreshToken=sessionStorage.getItem("094_dono_refresh_token")||"";
@@ -2671,7 +2768,7 @@ function backendCriarPedido(snap){
       headers:{ "Content-Type":"application/json", apikey:BACKEND_094.anonKey,
                 Authorization:"Bearer "+BACKEND_094.anonKey },
       body:JSON.stringify({ p:backendPayload(snap),
-                            turnstile_token:BACKEND_094.turnstileToken||"" })
+                            turnstile_token:(snap&&snap.turnstileToken)||BACKEND_094.turnstileToken||"" })
     }).then(function(r){ return r.json().catch(function(){return {};}).then(function(j){
       if(!r.ok) throw new Error((j&&j.message)||"Erro no servidor"); return j; }); });
   }
